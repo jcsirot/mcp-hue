@@ -7,6 +7,7 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use super::ToolError;
 use crate::hue::{
     HueClient,
+    color_names::{name_of_hex, name_of_kelvin},
     lights::{
         ColorUpdate, Dimming, Dynamics, Light, LightUpdate, MirekUpdate, OnState, Xy, hex_to_xy,
         kelvin_to_mirek, mirek_to_kelvin, xy_to_hex,
@@ -43,6 +44,9 @@ pub struct LightState {
     /// Current colour as `#RRGGBB`, at full intensity (see `brightness` for how bright
     /// it is). Same form as `color` in `set_light`. Null if the light cannot show colours.
     pub color_hex: Option<String>,
+    /// Approximate name of what the light shows, e.g. `orange`, `lime green` or
+    /// `warm white`. Null if the light has neither colours nor a tunable white.
+    pub color_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
@@ -69,6 +73,16 @@ impl From<Xy> for ColorXy {
 impl From<&Light> for LightState {
     fn from(light: &Light) -> Self {
         let temperature = light.color_temperature.as_ref();
+        let kelvin = temperature
+            .filter(|t| t.mirek_valid)
+            .and_then(|t| t.mirek)
+            .map(mirek_to_kelvin);
+        let color_hex = light.color.and_then(|color| xy_to_hex(color.xy));
+        // In white mode the temperature names the light better than its xy.
+        let color_name = kelvin
+            .map(name_of_kelvin)
+            .or_else(|| color_hex.as_deref().and_then(name_of_hex))
+            .map(str::to_owned);
         Self {
             id: light.id.clone(),
             name: light.metadata.name.clone(),
@@ -76,10 +90,7 @@ impl From<&Light> for LightState {
             brightness: light
                 .dimming
                 .map(|dimming| (dimming.brightness * 10.0).round() / 10.0),
-            color_temperature_kelvin: temperature
-                .filter(|t| t.mirek_valid)
-                .and_then(|t| t.mirek)
-                .map(mirek_to_kelvin),
+            color_temperature_kelvin: kelvin,
             color_temperature_range_kelvin: temperature.and_then(|t| t.mirek_schema).map(
                 |schema| KelvinRange {
                     min: mirek_to_kelvin(schema.mirek_maximum),
@@ -88,7 +99,8 @@ impl From<&Light> for LightState {
             ),
             supports_color: light.color.is_some(),
             color_xy: light.color.map(|color| color.xy.into()),
-            color_hex: light.color.and_then(|color| xy_to_hex(color.xy)),
+            color_hex,
+            color_name,
         }
     }
 }
@@ -357,11 +369,14 @@ mod tests {
                     y: 0.2255
                 }),
                 color_hex: Some("#FF58BF".to_owned()),
+                color_name: Some("light pink".to_owned()),
             }
         );
         assert_eq!(states[1].color_temperature_kelvin, Some(2732));
         assert!(!states[1].supports_color && states[1].color_xy.is_none());
         assert!(states[1].color_hex.is_none());
+        assert_eq!(states[1].color_name.as_deref(), Some("warm white"));
+        assert!(states[2].color_name.is_none());
         assert_eq!(
             (
                 states[2].brightness,

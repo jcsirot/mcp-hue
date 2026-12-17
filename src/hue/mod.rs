@@ -1,6 +1,7 @@
 //! Access to the Philips Hue bridge.
 
 mod client;
+pub mod color_names;
 pub mod discovery;
 pub mod lights;
 #[cfg(test)]
