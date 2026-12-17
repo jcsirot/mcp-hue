@@ -41,6 +41,8 @@ scenes, TLS and authentication of the MCP server itself are not implemented yet.
 - `src/hue/tls.rs`: rustls certificate verifier trusting only the Hue root CAs embedded
   from `certs/`, optionally requiring the certificate to match a given bridge id.
 - `src/hue/discovery.rs`: mDNS discovery of the `_hue._tcp.local.` service (`mdns-sd`).
+- `src/hue/color_names.rs`: approximate English names for a `#RRGGBB` colour (nearest
+  entry of a small table on the HSV wheel) or for a white's colour temperature.
 - `src/hue/testing.rs` (test only): a fake bridge built on `wiremock` with three lights
   (colour, white ambiance, plug), plus helpers such as `received_updates`.
 
