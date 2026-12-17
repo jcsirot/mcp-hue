@@ -2,6 +2,7 @@
 
 mod client;
 pub mod discovery;
+pub mod lights;
 #[cfg(test)]
 pub mod testing;
 mod tls;

@@ -4,15 +4,26 @@ An [MCP](https://modelcontextprotocol.io) server written in Rust to control a Ph
 
 ## Status
 
-The server can reach the Hue bridge and authenticate with it. It exposes two tools
+The server connects to the Hue bridge and controls its lights. It exposes these tools
 over the Streamable HTTP transport:
 
 | Tool | Purpose |
 | --- | --- |
 | `ping` | Checks that the MCP server is responding. |
 | `bridge_status` | Diagnoses the connection to the bridge: reachable, where the address came from, key accepted, name, model, id and version. |
+| `list_lights` | Lists the lights with their id, name and state (on/off, brightness, colour temperature, colour) and what each one supports. |
+| `set_light` | Changes one light, given by id or name: on/off, brightness, colour temperature in kelvin or colour as `#RRGGBB`, with an optional transition. |
 
-Light control, TLS and authentication of the MCP server itself are still to be done.
+Rooms, zones and scenes, TLS and authentication of the MCP server itself are still
+to be done.
+
+### Light control
+
+`set_light` checks what the light supports before sending anything: a white bulb
+refuses a colour, a plug refuses a brightness. Colour temperatures are clamped to
+the light's range, and the value actually applied is returned. Setting a
+brightness, colour or colour temperature also turns the light on, unless `on` is
+set to `false`. Colours only set the hue; the intensity comes from `brightness`.
 
 ## Configuration
 
