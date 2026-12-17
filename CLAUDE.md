@@ -16,8 +16,8 @@ that controls a Philips Hue bridge. It serves MCP over the Streamable HTTP trans
 (`rmcp` + `axum`) at `http://127.0.0.1:8080/mcp` by default. See [README.md](README.md)
 for the user-facing configuration.
 
-Current tools: `ping` and `bridge_status`. Light control, TLS and authentication of the
-MCP server itself are not implemented yet.
+Current tools: `ping`, `bridge_status`, `list_lights` and `set_light`. Rooms, zones,
+scenes, TLS and authentication of the MCP server itself are not implemented yet.
 
 ## Layout
 
@@ -30,12 +30,19 @@ MCP server itself are not implemented yet.
   `#[tool_router]` / `#[tool]` macros. Handles a configured bridge address or one found
   through mDNS (cached, shared by all sessions, searched again when the bridge stops
   answering). Discovery and client creation are injected (`FindFn`, `ConnectFn`) so they
-  can be replaced in tests.
-- `src/hue/client.rs`: `HueClient`, the HTTPS client for the bridge, and `HueError`.
+  can be replaced in tests. `with_client` runs a tool against the bridge, searches
+  again when a discovered bridge stops answering and maps `ToolError`s to messages.
+- `src/server/lights.rs`: the `list_lights` and `set_light` tools: MCP-facing types,
+  validation, lookup of a light by id or name, capability checks.
+- `src/hue/client.rs`: `HueClient`, the HTTPS client for the bridge, its generic
+  CLIP v2 `get_resources` / `put_resource` (envelope and status handling), and `HueError`.
+- `src/hue/lights.rs`: CLIP v2 light resources, the update body, and kelvin/mirek and
+  `#RRGGBB`/xy conversions.
 - `src/hue/tls.rs`: rustls certificate verifier trusting only the Hue root CAs embedded
   from `certs/`, optionally requiring the certificate to match a given bridge id.
 - `src/hue/discovery.rs`: mDNS discovery of the `_hue._tcp.local.` service (`mdns-sd`).
-- `src/hue/testing.rs` (test only): a fake bridge built on `wiremock`, plus helpers.
+- `src/hue/testing.rs` (test only): a fake bridge built on `wiremock` with three lights
+  (colour, white ambiance, plug), plus helpers such as `received_updates`.
 
 ## Commands
 
@@ -66,7 +73,10 @@ before committing. Keep CI on Ubuntu runners only: do not add Windows or macOS j
   `main` uses `anyhow` with `.context(...)`. Messages returned to MCP clients should say
   what is wrong and what to do about it (which variable to set, what to check).
 - **Tools**: tool results are structured (`Json<...>` with `JsonSchema` types). Document
-  fields with doc comments, since they end up in the schema seen by clients.
+  fields with doc comments, since they end up in the schema seen by clients. Tools that
+  talk to the bridge return `Result<Json<T>, String>` through `HueServer::with_client`,
+  so failures reach the client as tool errors with a message saying what to do. Set the
+  `annotations(...)` hints (read-only, idempotent…) on each tool.
 - **Tests**: unit tests live next to the code in `#[cfg(test)] mod tests`. They must not
   need real hardware or the network: use `hue::testing::fake_bridge()` and inject fakes
   instead of calling mDNS. Async tests use `#[tokio::test]`.

@@ -1,9 +1,12 @@
 //! MCP server definition: the tools exposed to clients.
 
+mod lights;
+
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
 use rmcp::{
     Json, ServerHandler,
+    handler::server::wrapper::Parameters,
     model::{Implementation, ServerCapabilities, ServerConfig},
     schemars::{self, JsonSchema},
     tool, tool_handler, tool_router,
@@ -148,6 +151,20 @@ impl Discovery {
         };
         cache.bridge = Some(bridge.clone());
         Ok(bridge)
+    }
+}
+
+/// Why a tool could not do its job.
+#[derive(Debug)]
+pub enum ToolError {
+    Hue(HueError),
+    /// The request cannot be served as asked; the message says why.
+    Invalid(String),
+}
+
+impl From<HueError> for ToolError {
+    fn from(err: HueError) -> Self {
+        Self::Hue(err)
     }
 }
 
@@ -337,6 +354,52 @@ impl HueServer {
         }
     }
 
+    /// Runs `op` against the bridge. A discovered bridge that stopped answering is
+    /// searched again once, and a bridge that served the request is pinned.
+    async fn with_client<T, F, Fut>(&self, op: F) -> Result<T, String>
+    where
+        F: Fn(HueClient) -> Fut,
+        Fut: Future<Output = Result<T, ToolError>>,
+    {
+        let discovery = match &self.source {
+            BridgeSource::Configured(bridge) => {
+                return op(bridge.client.clone())
+                    .await
+                    .map_err(|err| tool_error_message(err, &bridge.address));
+            }
+            BridgeSource::Discovered(discovery) => discovery,
+        };
+        let bridge = discovery
+            .bridge()
+            .await
+            .map_err(|failure| self.discovery_failed(failure).message)?;
+        let (bridge, result) = match op(bridge.client.clone()).await {
+            // The bridge may have moved (new DHCP lease…): look for it again. Tools
+            // only set states, so repeating a change that did go through is harmless.
+            Err(ToolError::Hue(
+                err @ (HueError::Unreachable(_) | HueError::Timeout | HueError::ConnectionLost(_)),
+            )) => {
+                let fresh = match discovery.refresh(&bridge).await {
+                    Ok(fresh) if fresh.address != bridge.address => fresh,
+                    Ok(_) => {
+                        return Err(tool_error_message(ToolError::Hue(err), &bridge.address));
+                    }
+                    Err(failure) => return Err(self.discovery_failed(failure).message),
+                };
+                let result = op(fresh.client.clone()).await;
+                (fresh, result)
+            }
+            result => (bridge, result),
+        };
+        match result {
+            Ok(value) => {
+                discovery.pin(&bridge).await;
+                Ok(value)
+            }
+            Err(err) => Err(tool_error_message(err, &bridge.address)),
+        }
+    }
+
     async fn check(&self, bridge: &Bridge, source: AddressSource) -> BridgeStatus {
         let mut status = BridgeStatus {
             address: Some(bridge.address.clone()),
@@ -377,6 +440,38 @@ impl HueServer {
     }
 }
 
+/// What to tell the client when a tool fails, including what to do about it.
+fn tool_error_message(err: ToolError, address: &str) -> String {
+    let err = match err {
+        ToolError::Invalid(message) => return message,
+        ToolError::Hue(err) => err,
+    };
+    match err {
+        HueError::MissingKey => format!(
+            "No application key is configured. Create one (see the README), set {APP_KEY_ENV} and restart the server."
+        ),
+        HueError::KeyRejected => format!(
+            "The bridge rejected the application key. Check {APP_KEY_ENV} or create a new key (see the README)."
+        ),
+        HueError::Unreachable(_)
+        | HueError::Untrusted(_)
+        | HueError::Timeout
+        | HueError::ConnectionLost(_) => format!(
+            "Cannot reach the bridge at {address}: {err}. Call bridge_status for a diagnosis."
+        ),
+        HueError::NotFound => {
+            "The light no longer exists on the bridge: call list_lights to get current ids."
+                .to_owned()
+        }
+        HueError::Busy => {
+            "The bridge is receiving too many requests: wait a second and try again.".to_owned()
+        }
+        HueError::Refused(_) | HueError::InvalidRequest(_) | HueError::Unexpected(_) => {
+            format!("{err}.")
+        }
+    }
+}
+
 #[tool_router]
 impl HueServer {
     #[tool(description = "Check that the Hue MCP server is up. Returns \"pong\".")]
@@ -390,6 +485,38 @@ impl HueServer {
     async fn bridge_status(&self) -> Json<BridgeStatus> {
         Json(self.status().await)
     }
+
+    #[tool(
+        description = "List the lights connected to the Hue bridge with their id, name and current state: on or off, brightness, colour temperature or colour, and what each light supports.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_lights(&self) -> Result<Json<lights::LightList>, String> {
+        self.with_client(|client| async move { lights::list(&client).await })
+            .await
+            .map(Json)
+    }
+
+    #[tool(
+        description = "Change one light: turn it on or off, set its brightness, its white colour temperature or its colour, optionally with a transition. The light is given by id or by name, as listed by list_lights.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_light(
+        &self,
+        Parameters(params): Parameters<lights::SetLightParams>,
+    ) -> Result<Json<lights::SetLightResult>, String> {
+        let change = params.validate()?;
+        self.with_client(|client| {
+            let change = change.clone();
+            async move { lights::apply(&client, &change).await }
+        })
+        .await
+        .map(Json)
+    }
 }
 
 #[tool_handler]
@@ -400,7 +527,9 @@ impl ServerHandler for HueServer {
                 env!("CARGO_PKG_NAME"),
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions("Controls a Philips Hue bridge on the local network.")
+            .with_instructions(
+                "Controls a Philips Hue bridge on the local network. Call list_lights to see the lights, then set_light to change one. If a call fails to reach the bridge, bridge_status explains why.",
+            )
     }
 }
 
@@ -417,8 +546,13 @@ mod tests {
     use super::*;
     use crate::hue::{
         ClientOptions,
-        testing::{VALID_KEY, closed_port_url, fake_bridge},
+        testing::{
+            DESK_LAMP, HALLWAY, VALID_KEY, closed_port_url, fake_bridge, received_updates,
+            stoppable_fake_bridge,
+        },
     };
+    use lights::SetLightParams;
+    use serde_json::json;
 
     fn options() -> ClientOptions {
         ClientOptions {
@@ -514,7 +648,7 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect();
         names.sort();
-        assert_eq!(names, ["bridge_status", "ping"]);
+        assert_eq!(names, ["bridge_status", "list_lights", "ping", "set_light"]);
     }
 
     #[test]
@@ -782,5 +916,264 @@ mod tests {
         assert!(first.reachable && second.reachable);
         // One search for the first address, one to replace it: not one per caller.
         assert_eq!(discovery.searches(), 2);
+    }
+
+    fn set(light: &str) -> SetLightParams {
+        SetLightParams {
+            light: light.to_owned(),
+            on: None,
+            brightness: None,
+            color_temperature_kelvin: None,
+            color: None,
+            transition_ms: None,
+        }
+    }
+
+    async fn set_light(
+        server: &HueServer,
+        params: SetLightParams,
+    ) -> Result<lights::SetLightResult, String> {
+        server
+            .set_light(Parameters(params))
+            .await
+            .map(|Json(result)| result)
+    }
+
+    #[tokio::test]
+    async fn lists_lights_sorted_by_name() {
+        let bridge = fake_bridge().await;
+        let list = server(&bridge.uri(), Some(VALID_KEY))
+            .list_lights()
+            .await
+            .map(|Json(list)| list)
+            .unwrap();
+        let names: Vec<_> = list.lights.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Desk lamp", "Hallway", "Plug"]);
+    }
+
+    #[tokio::test]
+    async fn list_lights_explains_a_missing_key() {
+        let bridge = fake_bridge().await;
+        let err = server(&bridge.uri(), None)
+            .list_lights()
+            .await
+            .map(|Json(list)| list)
+            .unwrap_err();
+        assert!(err.contains(APP_KEY_ENV), "{err}");
+    }
+
+    #[tokio::test]
+    async fn list_lights_points_to_bridge_status_when_unreachable() {
+        let err = server(&closed_port_url(), Some(VALID_KEY))
+            .list_lights()
+            .await
+            .map(|Json(list)| list)
+            .unwrap_err();
+        assert!(
+            err.contains("bridge.test") && err.contains("bridge_status"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_errors_never_contain_the_key() {
+        let bridge = fake_bridge().await;
+        let secret = "super-secret-key";
+        let server = server(&bridge.uri(), Some(secret));
+        let err = server
+            .list_lights()
+            .await
+            .map(|Json(list)| list)
+            .unwrap_err();
+        let err2 = set_light(
+            &server,
+            SetLightParams {
+                on: Some(true),
+                ..set("Hallway")
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!format!("{err} {err2}").contains(secret));
+    }
+
+    #[tokio::test]
+    async fn setting_brightness_by_name_turns_the_light_on() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let result = set_light(
+            &server,
+            SetLightParams {
+                brightness: Some(30.0),
+                ..set("hallway")
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!((result.id.as_str(), result.on), (HALLWAY, Some(true)));
+        assert_eq!(
+            received_updates(&bridge).await,
+            [(
+                HALLWAY.to_owned(),
+                json!({"on": {"on": true}, "dimming": {"brightness": 30.0}})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn turning_off_sends_only_that() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        set_light(
+            &server,
+            SetLightParams {
+                on: Some(false),
+                transition_ms: Some(2000),
+                ..set(DESK_LAMP)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            received_updates(&bridge).await,
+            [(
+                DESK_LAMP.to_owned(),
+                json!({"on": {"on": false}, "dynamics": {"duration": 2000}})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn colour_temperature_is_clamped_to_the_light_range() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let result = set_light(
+            &server,
+            SetLightParams {
+                color_temperature_kelvin: Some(1500),
+                ..set("Hallway")
+            },
+        )
+        .await
+        .unwrap();
+
+        // Hallway goes down to 454 mirek, about 2203 K.
+        assert_eq!(result.color_temperature_kelvin, Some(2203));
+        assert_eq!(
+            received_updates(&bridge).await,
+            [(
+                HALLWAY.to_owned(),
+                json!({"on": {"on": true}, "color_temperature": {"mirek": 454}})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn sets_a_colour() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        set_light(
+            &server,
+            SetLightParams {
+                color: Some("#0000FF".to_owned()),
+                ..set("Desk lamp")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            received_updates(&bridge).await,
+            [(
+                DESK_LAMP.to_owned(),
+                json!({"on": {"on": true}, "color": {"xy": {"x": 0.1355, "y": 0.0399}}})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_what_a_light_cannot_do_without_calling_put() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let cases = [
+            (
+                SetLightParams {
+                    color: Some("#FF0000".to_owned()),
+                    ..set("Hallway")
+                },
+                "color_temperature_kelvin",
+            ),
+            (
+                SetLightParams {
+                    brightness: Some(50.0),
+                    ..set("Plug")
+                },
+                "cannot be dimmed",
+            ),
+            (
+                SetLightParams {
+                    color_temperature_kelvin: Some(2700),
+                    ..set("Plug")
+                },
+                "no adjustable",
+            ),
+            (
+                SetLightParams {
+                    on: Some(true),
+                    ..set("Kitchen")
+                },
+                "No light is named",
+            ),
+            (set("Hallway"), "Nothing to change"),
+        ];
+        for (params, expected) in cases {
+            let err = set_light(&server, params.clone()).await.unwrap_err();
+            assert!(err.contains(expected), "{params:?}: {err}");
+        }
+        assert!(received_updates(&bridge).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tools_search_again_when_the_discovered_bridge_moved() {
+        let bridge = fake_bridge().await;
+        let stale = closed_port_url();
+        let discovery =
+            FakeDiscovery::new(vec![found(host_of(&stale)), found(host_of(&bridge.uri()))]);
+        let server = discovery.server(&with_key());
+
+        set_light(
+            &server,
+            SetLightParams {
+                on: Some(true),
+                ..set("Plug")
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(discovery.searches(), 2);
+        assert_eq!(received_updates(&bridge).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tools_pin_the_bridge_that_served_them() {
+        let first = stoppable_fake_bridge().await;
+        let other = fake_bridge().await;
+        let discovery = FakeDiscovery::new(vec![
+            found_with_id("aaaa", host_of(&first.uri())),
+            found_with_id("bbbb", host_of(&other.uri())),
+        ]);
+        let server = discovery.server(&with_key());
+        server.list_lights().await.map(|Json(list)| list).unwrap();
+
+        drop(first); // the bridge that served the tools goes away
+        let err = server
+            .list_lights()
+            .await
+            .map(|Json(list)| list)
+            .unwrap_err();
+
+        assert!(err.contains("(aaaa) no longer answers"), "{err}");
+        assert!(other.received_requests().await.unwrap().is_empty());
     }
 }
