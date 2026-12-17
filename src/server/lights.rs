@@ -2,6 +2,7 @@
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use super::ToolError;
 use crate::hue::{
@@ -256,16 +257,25 @@ pub async fn apply(client: &HueClient, change: &LightChange) -> Result<SetLightR
     })
 }
 
+/// A light name folded for lookup: case and accents ignored, so that "sejour"
+/// finds "Séjour".
+fn name_key(name: &str) -> String {
+    name.trim()
+        .nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+}
+
 /// Finds a light by id, or else by name.
 fn resolve<'a>(lights: &'a [Light], wanted: &str) -> Result<&'a Light, ToolError> {
     if let Some(light) = lights.iter().find(|light| light.id == wanted) {
         return Ok(light);
     }
-    // Names may hold accents ("Séjour"): compare them in Unicode lowercase.
-    let wanted_lower = wanted.to_lowercase();
+    let wanted_key = name_key(wanted);
     let named: Vec<_> = lights
         .iter()
-        .filter(|light| light.metadata.name.trim().to_lowercase() == wanted_lower)
+        .filter(|light| name_key(&light.metadata.name) == wanted_key)
         .collect();
     match named.as_slice() {
         [light] => Ok(light),
@@ -383,7 +393,21 @@ mod tests {
     fn matches_names_with_accents() {
         let mut lights = lights();
         lights[0].metadata.name = "Séjour".to_owned();
-        assert_eq!(resolve(&lights, "SÉJOUR").unwrap().id, DESK_LAMP);
+        for wanted in ["SÉJOUR", "sejour", "Sejour"] {
+            assert_eq!(resolve(&lights, wanted).unwrap().id, DESK_LAMP, "{wanted}");
+        }
+    }
+
+    #[test]
+    fn names_differing_only_by_accents_are_ambiguous() {
+        let mut lights = lights();
+        lights[0].metadata.name = "Séjour".to_owned();
+        lights[1].metadata.name = "Sejour".to_owned();
+        let message = invalid(resolve(&lights, "sejour").unwrap_err());
+        assert!(
+            message.contains(DESK_LAMP) && message.contains(HALLWAY),
+            "{message}"
+        );
     }
 
     #[test]

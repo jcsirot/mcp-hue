@@ -1,6 +1,12 @@
 //! HTTP client for the Hue bridge local API.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use reqwest::{RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned, de::IgnoredAny};
@@ -92,6 +98,9 @@ pub struct HueClient {
     http: reqwest::Client,
     base_url: String,
     app_key: Option<AppKey>,
+    /// Set once the bridge accepted the key, even if the request then failed.
+    /// Shared by the clones of this client.
+    key_accepted: Arc<AtomicBool>,
 }
 
 impl HueClient {
@@ -129,11 +138,17 @@ impl HueClient {
             http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             app_key,
+            key_accepted: Arc::default(),
         })
     }
 
     pub fn has_app_key(&self) -> bool {
         self.app_key.is_some()
+    }
+
+    /// Whether the bridge has accepted the application key on some request.
+    pub fn key_accepted(&self) -> bool {
+        self.key_accepted.load(Ordering::Relaxed)
     }
 
     /// Reads the bridge identity. Works without an application key.
@@ -206,11 +221,14 @@ impl HueClient {
             }
             _ => {}
         }
+        // Any other answer went through the key check.
+        self.key_accepted.store(true, Ordering::Relaxed);
         let body = response.bytes().await.map_err(|err| {
             if err.is_timeout() {
                 HueError::Timeout
             } else {
-                HueError::Unexpected(root_cause(&err))
+                // The bridge went away while sending the body.
+                HueError::ConnectionLost(root_cause(&err))
             }
         })?;
         let envelope = serde_json::from_slice::<Envelope<T>>(&body);
@@ -487,5 +505,40 @@ mod tests {
         let bridge = fake_bridge().await;
         let err = client(&bridge.uri(), Some("wrong")).lights().await;
         assert!(matches!(err, Err(HueError::KeyRejected)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn reports_a_body_cut_short_as_a_lost_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await;
+            // Promises 100 bytes, sends a few, then hangs up.
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\":")
+                .await;
+        });
+
+        let client = client(&format!("http://{addr}"), Some(KEY));
+        let err = client.lights().await;
+        assert!(matches!(err, Err(HueError::ConnectionLost(_))), "{err:?}");
+        assert!(client.key_accepted());
+    }
+
+    #[tokio::test]
+    async fn remembers_whether_the_key_was_accepted() {
+        let bridge = fake_bridge().await;
+        let rejected = client(&bridge.uri(), Some("wrong"));
+        let _ = rejected.lights().await;
+        assert!(!rejected.key_accepted());
+
+        let accepted = client(&bridge.uri(), Some(KEY));
+        accepted.lights().await.unwrap();
+        // Clones share what was learnt.
+        assert!(accepted.clone().key_accepted());
     }
 }

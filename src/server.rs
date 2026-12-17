@@ -373,7 +373,13 @@ impl HueServer {
             .bridge()
             .await
             .map_err(|failure| self.discovery_failed(failure).message)?;
-        let (bridge, result) = match op(bridge.client.clone()).await {
+        let result = op(bridge.client.clone()).await;
+        // Pinned as soon as the key is accepted, even if the tool then failed:
+        // the key must never be sent to another bridge afterwards.
+        if bridge.client.key_accepted() {
+            discovery.pin(&bridge).await;
+        }
+        let (bridge, result) = match result {
             // The bridge may have moved (new DHCP lease…): look for it again. Tools
             // only set states, so repeating a change that did go through is harmless.
             Err(ToolError::Hue(
@@ -387,17 +393,14 @@ impl HueServer {
                     Err(failure) => return Err(self.discovery_failed(failure).message),
                 };
                 let result = op(fresh.client.clone()).await;
+                if fresh.client.key_accepted() {
+                    discovery.pin(&fresh).await;
+                }
                 (fresh, result)
             }
             result => (bridge, result),
         };
-        match result {
-            Ok(value) => {
-                discovery.pin(&bridge).await;
-                Ok(value)
-            }
-            Err(err) => Err(tool_error_message(err, &bridge.address)),
-        }
+        result.map_err(|err| tool_error_message(err, &bridge.address))
     }
 
     async fn check(&self, bridge: &Bridge, source: AddressSource) -> BridgeStatus {
@@ -1167,6 +1170,38 @@ mod tests {
         server.list_lights().await.map(|Json(list)| list).unwrap();
 
         drop(first); // the bridge that served the tools goes away
+        let err = server
+            .list_lights()
+            .await
+            .map(|Json(list)| list)
+            .unwrap_err();
+
+        assert!(err.contains("(aaaa) no longer answers"), "{err}");
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_tool_still_pins_the_bridge_that_accepted_the_key() {
+        let first = stoppable_fake_bridge().await;
+        let other = fake_bridge().await;
+        let discovery = FakeDiscovery::new(vec![
+            found_with_id("aaaa", host_of(&first.uri())),
+            found_with_id("bbbb", host_of(&other.uri())),
+        ]);
+        let server = discovery.server(&with_key());
+        // The lights are read with the key, then the change is refused.
+        let err = set_light(
+            &server,
+            SetLightParams {
+                brightness: Some(50.0),
+                ..set("Plug")
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cannot be dimmed"), "{err}");
+
+        drop(first);
         let err = server
             .list_lights()
             .await
