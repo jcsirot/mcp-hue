@@ -11,7 +11,7 @@ over the Streamable HTTP transport:
 | --- | --- |
 | `ping` | Checks that the MCP server is responding. |
 | `bridge_status` | Diagnoses the connection to the bridge: reachable, where the address came from, key accepted, name, model, id and version. |
-| `list_lights` | Lists the lights with their id, name and state (on/off, brightness, colour temperature, colour) and what each one supports. |
+| `list_lights` | Lists the lights with their id, name and state (on/off, brightness, colour temperature, colour as CIE xy and as `#RRGGBB`) and what each one supports. |
 | `set_light` | Changes one light, given by id or name: on/off, brightness, colour temperature in kelvin or colour as `#RRGGBB`, with an optional transition. |
 
 Rooms, zones and scenes, TLS and authentication of the MCP server itself are still

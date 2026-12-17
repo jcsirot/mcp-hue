@@ -9,7 +9,7 @@ use crate::hue::{
     HueClient,
     lights::{
         ColorUpdate, Dimming, Dynamics, Light, LightUpdate, MirekUpdate, OnState, Xy, hex_to_xy,
-        kelvin_to_mirek, mirek_to_kelvin,
+        kelvin_to_mirek, mirek_to_kelvin, xy_to_hex,
     },
 };
 
@@ -40,6 +40,9 @@ pub struct LightState {
     pub supports_color: bool,
     /// Current colour as CIE xy coordinates. Null if the light cannot show colours.
     pub color_xy: Option<ColorXy>,
+    /// Current colour as `#RRGGBB`, at full intensity (see `brightness` for how bright
+    /// it is). Same form as `color` in `set_light`. Null if the light cannot show colours.
+    pub color_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
@@ -85,6 +88,7 @@ impl From<&Light> for LightState {
             ),
             supports_color: light.color.is_some(),
             color_xy: light.color.map(|color| color.xy.into()),
+            color_hex: light.color.and_then(|color| xy_to_hex(color.xy)),
         }
     }
 }
@@ -352,10 +356,12 @@ mod tests {
                     x: 0.4605,
                     y: 0.2255
                 }),
+                color_hex: Some("#FF58BF".to_owned()),
             }
         );
         assert_eq!(states[1].color_temperature_kelvin, Some(2732));
         assert!(!states[1].supports_color && states[1].color_xy.is_none());
+        assert!(states[1].color_hex.is_none());
         assert_eq!(
             (
                 states[2].brightness,

@@ -142,9 +142,58 @@ pub fn hex_to_xy(hex: &str) -> Result<Xy, String> {
     })
 }
 
+/// Converts xy back to the brightest `#RRGGBB` of that hue: the inverse of
+/// [`hex_to_xy`]. Colours outside sRGB are clipped to its nearest edge.
+/// Returns `None` for coordinates that are not a colour (y not positive).
+pub fn xy_to_hex(xy: Xy) -> Option<String> {
+    if xy.y <= 0.0 || !xy.y.is_finite() || !xy.x.is_finite() {
+        return None;
+    }
+    // Brightness is reported separately, so take Y = 1 and scale up afterwards.
+    let big_x = xy.x / xy.y;
+    let big_z = (1.0 - xy.x - xy.y) / xy.y;
+    let linear = [
+        big_x * 1.656_492 - 0.354_851 - big_z * 0.255_038,
+        -big_x * 0.707_196 + 1.655_397 + big_z * 0.036_152,
+        big_x * 0.051_713 - 0.121_364 + big_z * 1.011_530,
+    ]
+    .map(|v| v.max(0.0));
+    let max = linear.iter().copied().fold(0.0, f64::max);
+    if max <= 0.0 {
+        return None;
+    }
+    let [r, g, b] = linear.map(|v| {
+        let v = v / max;
+        let encoded = if v > 0.003_130_8 {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        } else {
+            v * 12.92
+        };
+        (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+    });
+    Some(format!("#{r:02X}{g:02X}{b:02X}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_xy_back_to_hex() {
+        for hex in [
+            "#FF0000", "#00FF00", "#0000FF", "#FF8800", "#00FFFF", "#FF00FF",
+        ] {
+            assert_eq!(
+                xy_to_hex(hex_to_xy(hex).unwrap()).as_deref(),
+                Some(hex),
+                "{hex}"
+            );
+        }
+        // A colour outside sRGB is clipped, but keeps its hue.
+        let green = xy_to_hex(Xy { x: 0.3, y: 0.6 }).unwrap();
+        assert!(green.starts_with('#') && &green[3..5] == "FF", "{green}");
+        assert_eq!(xy_to_hex(Xy { x: 0.3, y: 0.0 }), None);
+    }
 
     #[test]
     fn converts_between_kelvin_and_mirek() {
