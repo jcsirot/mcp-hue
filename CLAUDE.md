@@ -91,11 +91,16 @@ CI (`.github/workflows/ci.yml`, `ubuntu-latest` only) runs `fmt --check`, `clipp
 warnings denied and `test` on every pull request and push to `main`. Run all three
 before committing. Keep CI on Ubuntu runners only: do not add Windows or macOS jobs.
 
-`.github/workflows/release.yml` builds static `aarch64` and `x86_64` musl binaries
-with `cargo zigbuild`, lints `deploy/install.sh` with shellcheck, installs and runs
-the service under systemd on the runner, and, for a `v<version>` tag matching
-`Cargo.toml`, publishes the GitHub release. It also runs on pull requests touching
-the build or `deploy/`. Keep `deploy/install.sh` POSIX sh.
+Releases go through Release Please (`.github/workflows/release-please.yml`,
+`release-please-config.json`, `.release-please-manifest.json`): it maintains a
+release pull request from the Conventional Commits on `main` (which is why pull
+request titles must follow them), and merging it tags `v<version>` and creates the
+GitHub release as a draft. It then calls `.github/workflows/release.yml`, which
+builds static `aarch64` and `x86_64` musl binaries with `cargo zigbuild`, lints
+`deploy/install.sh` with shellcheck, installs and runs the service under systemd on
+the runner, attaches the files to the release and only then publishes the draft.
+`release.yml` also runs on pull requests touching the build or `deploy/`. Do not
+bump the version or edit `CHANGELOG.md` by hand. Keep `deploy/install.sh` POSIX sh.
 
 ## Conventions
 

@@ -275,10 +275,22 @@ outbound addresses and your local network.
 
 ### Releasing
 
-Bump `version` in `Cargo.toml`, merge, then push a tag `v<version>` on `main`. The
-`Release` workflow builds the binaries, tests the install script under systemd and
-publishes the GitHub release. Pull requests changing the build or `deploy/` run the
-same build and test without publishing.
+Releases are made by [Release Please](https://github.com/googleapis/release-please)
+from the Conventional Commits titles of the pull requests merged on `main`: it keeps
+a `chore(release): release <version>` pull request open, which bumps the version in
+`Cargo.toml` and updates `CHANGELOG.md`. Before 1.0, `feat` bumps the minor version
+and `fix` the patch version. Merging that pull request tags `v<version>` and creates
+the GitHub release as a draft, then the `Release` workflow builds the binaries,
+tests the install script under systemd, attaches the files to the release and
+publishes it. If a build or test fails, the release stays a draft and the previous
+one remains the latest. Running `Release` by
+hand with a tag rebuilds the files of that release. Pull requests changing the build
+or `deploy/` run the same build and test without publishing.
+
+Release Please needs the repository setting *Actions › General › Allow GitHub
+Actions to create and approve pull requests*. Its pull request is opened with the
+workflow token, so CI does not run on it on its own: close and reopen it, or push an
+empty commit to it, to run the checks.
 
 ## Development
 
