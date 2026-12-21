@@ -16,8 +16,9 @@ that controls a Philips Hue bridge. It serves MCP over the Streamable HTTP trans
 (`rmcp` + `axum`) at `http://127.0.0.1:8080/mcp` by default. See [README.md](README.md)
 for the user-facing configuration.
 
-Current tools: `ping`, `bridge_status`, `list_lights` and `set_light`. Rooms, zones,
-scenes, TLS and authentication of the MCP server itself are not implemented yet.
+Current tools: `ping`, `bridge_status`, `list_lights`, `set_light`, `list_groups` and
+`set_group`. Scenes, TLS and authentication of the MCP server itself are not
+implemented yet.
 
 ## Layout
 
@@ -34,17 +35,24 @@ scenes, TLS and authentication of the MCP server itself are not implemented yet.
   again when a discovered bridge stops answering and maps `ToolError`s to messages.
 - `src/server/lights.rs`: the `list_lights` and `set_light` tools: MCP-facing types,
   validation, lookup of a light by id or name, capability checks.
+- `src/server/groups.rs`: the `list_groups` and `set_group` tools: rooms, zones and the
+  whole home (`all`), changed through their grouped light.
+- `src/server/lookup.rs`: lookup by id or by name (case and accents ignored), shared
+  by lights and groups.
 - `src/hue/client.rs`: `HueClient`, the HTTPS client for the bridge, its generic
   CLIP v2 `get_resources` / `put_resource` (envelope and status handling), and `HueError`.
 - `src/hue/lights.rs`: CLIP v2 light resources, the update body, and kelvin/mirek and
   `#RRGGBB`/xy conversions.
+- `src/hue/groups.rs`: CLIP v2 rooms, zones, bridge home, devices and grouped lights,
+  and how to find the lights of a group.
 - `src/hue/tls.rs`: rustls certificate verifier trusting only the Hue root CAs embedded
   from `certs/`, optionally requiring the certificate to match a given bridge id.
 - `src/hue/discovery.rs`: mDNS discovery of the `_hue._tcp.local.` service (`mdns-sd`).
 - `src/hue/color_names.rs`: approximate English names for a `#RRGGBB` colour (nearest
   entry of a small table on the HSV wheel) or for a white's colour temperature.
 - `src/hue/testing.rs` (test only): a fake bridge built on `wiremock` with three lights
-  (colour, white ambiance, plug), plus helpers such as `received_updates`.
+  (colour, white ambiance, plug), a room, a zone and the home, plus helpers such as
+  `received_updates`.
 
 ## Commands
 

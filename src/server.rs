@@ -1,6 +1,8 @@
 //! MCP server definition: the tools exposed to clients.
 
+mod groups;
 mod lights;
+mod lookup;
 
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
@@ -463,7 +465,7 @@ fn tool_error_message(err: ToolError, address: &str) -> String {
             "Cannot reach the bridge at {address}: {err}. Call bridge_status for a diagnosis."
         ),
         HueError::NotFound => {
-            "The light no longer exists on the bridge: call list_lights to get current ids."
+            "The light or group no longer exists on the bridge: call list_lights or list_groups to get current ids."
                 .to_owned()
         }
         HueError::Busy => {
@@ -520,6 +522,37 @@ impl HueServer {
         .await
         .map(Json)
     }
+    #[tool(
+        description = "List the rooms and zones of the Hue bridge, plus `All lights` (every light), with whether their lights are on, their average brightness and the lights they contain.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_groups(&self) -> Result<Json<groups::GroupList>, String> {
+        self.with_client(|client| async move { groups::list(&client).await })
+            .await
+            .map(Json)
+    }
+
+    #[tool(
+        description = "Change every light of a room, a zone or the whole home at once: turn them on or off, set their brightness, white colour temperature or colour, optionally with a transition. The group is given by id or name, as listed by list_groups, or `all` for every light.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_group(
+        &self,
+        Parameters(params): Parameters<groups::SetGroupParams>,
+    ) -> Result<Json<groups::SetGroupResult>, String> {
+        let change = params.validate()?;
+        self.with_client(|client| {
+            let change = change.clone();
+            async move { groups::apply(&client, &change).await }
+        })
+        .await
+        .map(Json)
+    }
 }
 
 #[tool_handler]
@@ -531,7 +564,7 @@ impl ServerHandler for HueServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Controls a Philips Hue bridge on the local network. Call list_lights to see the lights, then set_light to change one. If a call fails to reach the bridge, bridge_status explains why.",
+                "Controls a Philips Hue bridge on the local network. Call list_lights to see the lights and set_light to change one; call list_groups to see rooms and zones and set_group to change all their lights at once (`all` for the whole home). If a call fails to reach the bridge, bridge_status explains why.",
             )
     }
 }
@@ -550,10 +583,12 @@ mod tests {
     use crate::hue::{
         ClientOptions,
         testing::{
-            DESK_LAMP, HALLWAY, VALID_KEY, closed_port_url, fake_bridge, received_updates,
+            DESK_LAMP, EVENING_ZONE_LIGHTS, HALLWAY, HOME, HOME_LIGHTS, LIVING_ROOM,
+            LIVING_ROOM_LIGHTS, VALID_KEY, closed_port_url, fake_bridge, received_updates,
             stoppable_fake_bridge,
         },
     };
+    use groups::{GroupKind, SetGroupParams};
     use lights::SetLightParams;
     use serde_json::json;
 
@@ -651,7 +686,17 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect();
         names.sort();
-        assert_eq!(names, ["bridge_status", "list_lights", "ping", "set_light"]);
+        assert_eq!(
+            names,
+            [
+                "bridge_status",
+                "list_groups",
+                "list_lights",
+                "ping",
+                "set_group",
+                "set_light"
+            ]
+        );
     }
 
     #[test]
@@ -1131,6 +1176,155 @@ mod tests {
         ];
         for (params, expected) in cases {
             let err = set_light(&server, params.clone()).await.unwrap_err();
+            assert!(err.contains(expected), "{params:?}: {err}");
+        }
+        assert!(received_updates(&bridge).await.is_empty());
+    }
+
+    fn group(name: &str) -> SetGroupParams {
+        SetGroupParams {
+            group: name.to_owned(),
+            on: None,
+            brightness: None,
+            color_temperature_kelvin: None,
+            color: None,
+            transition_ms: None,
+        }
+    }
+
+    async fn set_group(
+        server: &HueServer,
+        params: SetGroupParams,
+    ) -> Result<groups::SetGroupResult, String> {
+        server
+            .set_group(Parameters(params))
+            .await
+            .map(|Json(result)| result)
+    }
+
+    #[tokio::test]
+    async fn lists_the_home_then_rooms_and_zones() {
+        let bridge = fake_bridge().await;
+        let list = server(&bridge.uri(), Some(VALID_KEY))
+            .list_groups()
+            .await
+            .map(|Json(list)| list)
+            .unwrap();
+        let summary: Vec<_> = list
+            .groups
+            .iter()
+            .map(|g| (g.name.as_str(), g.kind, g.lights.join(", ")))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "All lights",
+                    GroupKind::Home,
+                    "Desk lamp, Hallway, Plug".to_owned()
+                ),
+                ("Living room", GroupKind::Room, "Desk lamp, Plug".to_owned()),
+                ("Soirée", GroupKind::Zone, "Desk lamp, Hallway".to_owned()),
+            ]
+        );
+        assert_eq!(list.groups[0].id, HOME);
+        assert!(list.groups[1].on);
+        assert_eq!(list.groups[1].brightness, Some(79.8));
+    }
+
+    #[tokio::test]
+    async fn turns_everything_off_with_all() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let result = set_group(
+            &server,
+            SetGroupParams {
+                on: Some(false),
+                ..group("all")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (result.name.as_str(), result.on),
+            ("All lights", Some(false))
+        );
+        assert!(result.lights_partly_changed.is_empty());
+        assert_eq!(
+            received_updates(&bridge).await,
+            [(HOME_LIGHTS.to_owned(), json!({"on": {"on": false}}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn colours_a_room_and_reports_lights_that_cannot_follow() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let result = set_group(
+            &server,
+            SetGroupParams {
+                color: Some("#0000FF".to_owned()),
+                brightness: Some(40.0),
+                ..group("living ROOM")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.id, LIVING_ROOM);
+        assert_eq!(result.lights_partly_changed, ["Plug"]);
+        assert_eq!(
+            received_updates(&bridge).await,
+            [(
+                LIVING_ROOM_LIGHTS.to_owned(),
+                json!({
+                    "on": {"on": true},
+                    "dimming": {"brightness": 40.0},
+                    "color": {"xy": {"x": 0.1355, "y": 0.0399}}
+                })
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn group_colour_temperature_is_clamped_to_the_widest_range() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        // Desk lamp goes down to 500 mirek (2000 K), Hallway only to 454.
+        let result = set_group(
+            &server,
+            SetGroupParams {
+                color_temperature_kelvin: Some(1500),
+                ..group("soiree")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.color_temperature_kelvin, Some(2000));
+        assert_eq!(
+            received_updates(&bridge).await,
+            [(
+                EVENING_ZONE_LIGHTS.to_owned(),
+                json!({"on": {"on": true}, "color_temperature": {"mirek": 500}})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_what_no_light_of_the_group_can_do() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let cases = [
+            (
+                SetGroupParams {
+                    on: Some(true),
+                    ..group("Kitchen")
+                },
+                "No room or zone is named",
+            ),
+            (group("all"), "Nothing to change"),
+        ];
+        for (params, expected) in cases {
+            let err = set_group(&server, params.clone()).await.unwrap_err();
             assert!(err.contains(expected), "{params:?}: {err}");
         }
         assert!(received_updates(&bridge).await.is_empty());

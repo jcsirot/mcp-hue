@@ -2,9 +2,11 @@
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
-use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-use super::ToolError;
+use super::{
+    ToolError,
+    lookup::{self, Kind},
+};
 use crate::hue::{
     HueClient,
     color_names::{name_of_hex, name_of_kelvin},
@@ -134,11 +136,92 @@ pub struct SetLightParams {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LightChange {
     light: String,
-    on: Option<bool>,
-    brightness: Option<f64>,
-    kelvin: Option<u32>,
-    color: Option<Xy>,
-    transition_ms: Option<u32>,
+    settings: Settings,
+}
+
+/// Validated changes for a light or a group of lights.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Settings {
+    pub on: Option<bool>,
+    pub brightness: Option<f64>,
+    pub kelvin: Option<u32>,
+    pub color: Option<Xy>,
+    pub transition_ms: Option<u32>,
+}
+
+impl Settings {
+    /// Checks what can be checked without asking the bridge.
+    pub fn validate(
+        on: Option<bool>,
+        brightness: Option<f64>,
+        kelvin: Option<u32>,
+        color: Option<&str>,
+        transition_ms: Option<u32>,
+    ) -> Result<Self, String> {
+        if on.is_none() && brightness.is_none() && kelvin.is_none() && color.is_none() {
+            return Err(
+                "Nothing to change: set at least one of `on`, `brightness`, `color_temperature_kelvin` or `color`."
+                    .into(),
+            );
+        }
+        if let Some(brightness) = brightness
+            && !(0.0..=100.0).contains(&brightness)
+        {
+            return Err(format!(
+                "`brightness` must be between 0 and 100 (got {brightness})."
+            ));
+        }
+        if let Some(kelvin) = kelvin
+            && !KELVIN_RANGE.contains(&kelvin)
+        {
+            return Err(format!(
+                "`color_temperature_kelvin` must be between {} and {} (got {kelvin}); most lights support 2000 to 6500.",
+                KELVIN_RANGE.start(),
+                KELVIN_RANGE.end()
+            ));
+        }
+        if color.is_some() && kelvin.is_some() {
+            return Err(
+                "Set either `color` or `color_temperature_kelvin`, not both: a light shows one or the other."
+                    .into(),
+            );
+        }
+        let color = color
+            .map(hex_to_xy)
+            .transpose()
+            .map_err(|err| format!("`color`: {err}."))?;
+        Ok(Self {
+            on,
+            brightness,
+            kelvin,
+            color,
+            transition_ms,
+        })
+    }
+
+    /// Whether the light is switched on: as asked, or else on when adjusted.
+    /// Adjusting a light that is off means wanting to see it.
+    pub fn switched_on(&self) -> Option<bool> {
+        let adjusts = self.brightness.is_some() || self.kelvin.is_some() || self.color.is_some();
+        self.on.or(adjusts.then_some(true))
+    }
+
+    /// The body to send, with the colour temperature already clamped to `mirek`.
+    pub fn update(&self, mirek: Option<u16>) -> LightUpdate {
+        LightUpdate {
+            on: self.switched_on().map(|on| OnState { on }),
+            dimming: self.brightness.map(|brightness| Dimming { brightness }),
+            color_temperature: mirek.map(|mirek| MirekUpdate { mirek }),
+            color: self.color.map(|xy| ColorUpdate { xy }),
+            dynamics: self.transition_ms.map(|duration| Dynamics { duration }),
+        }
+    }
+}
+
+/// `kelvin` as mirek, clamped to `min..=max` mirek.
+pub(super) fn clamped_mirek(kelvin: u32, min: u16, max: u16) -> u16 {
+    let mirek = kelvin_to_mirek(kelvin).clamp(u32::from(min), u32::from(max));
+    u16::try_from(mirek).expect("clamped to a u16 range")
 }
 
 impl SetLightParams {
@@ -148,52 +231,14 @@ impl SetLightParams {
         if light.is_empty() {
             return Err("`light` is empty: give a light id or name from list_lights.".into());
         }
-        if self.on.is_none()
-            && self.brightness.is_none()
-            && self.color_temperature_kelvin.is_none()
-            && self.color.is_none()
-        {
-            return Err(
-                "Nothing to change: set at least one of `on`, `brightness`, `color_temperature_kelvin` or `color`."
-                    .into(),
-            );
-        }
-        if let Some(brightness) = self.brightness
-            && !(0.0..=100.0).contains(&brightness)
-        {
-            return Err(format!(
-                "`brightness` must be between 0 and 100 (got {brightness})."
-            ));
-        }
-        if let Some(kelvin) = self.color_temperature_kelvin
-            && !KELVIN_RANGE.contains(&kelvin)
-        {
-            return Err(format!(
-                "`color_temperature_kelvin` must be between {} and {} (got {kelvin}); most lights support 2000 to 6500.",
-                KELVIN_RANGE.start(),
-                KELVIN_RANGE.end()
-            ));
-        }
-        if self.color.is_some() && self.color_temperature_kelvin.is_some() {
-            return Err(
-                "Set either `color` or `color_temperature_kelvin`, not both: a light shows one or the other."
-                    .into(),
-            );
-        }
-        let color = self
-            .color
-            .as_deref()
-            .map(hex_to_xy)
-            .transpose()
-            .map_err(|err| format!("`color`: {err}."))?;
-        Ok(LightChange {
-            light,
-            on: self.on,
-            brightness: self.brightness,
-            kelvin: self.color_temperature_kelvin,
-            color,
-            transition_ms: self.transition_ms,
-        })
+        let settings = Settings::validate(
+            self.on,
+            self.brightness,
+            self.color_temperature_kelvin,
+            self.color.as_deref(),
+            self.transition_ms,
+        )?;
+        Ok(LightChange { light, settings })
     }
 }
 
@@ -217,13 +262,14 @@ pub async fn apply(client: &HueClient, change: &LightChange) -> Result<SetLightR
     let lights = client.lights().await?;
     let light = resolve(&lights, &change.light)?;
     let name = &light.metadata.name;
+    let settings = &change.settings;
 
-    if change.brightness.is_some() && light.dimming.is_none() {
+    if settings.brightness.is_some() && light.dimming.is_none() {
         return Err(ToolError::Invalid(format!(
             "{name} cannot be dimmed: it can only be turned on or off."
         )));
     }
-    if change.color.is_some() && light.color.is_none() {
+    if settings.color.is_some() && light.color.is_none() {
         let hint = if light.color_temperature.is_some() {
             " Use `color_temperature_kelvin` for a warmer or cooler white."
         } else {
@@ -233,7 +279,7 @@ pub async fn apply(client: &HueClient, change: &LightChange) -> Result<SetLightR
             "{name} cannot show colours.{hint}"
         )));
     }
-    let mirek = match change.kelvin {
+    let mirek = match settings.kelvin {
         None => None,
         Some(kelvin) => {
             let schema = light
@@ -243,78 +289,43 @@ pub async fn apply(client: &HueClient, change: &LightChange) -> Result<SetLightR
                 .ok_or_else(|| {
                     ToolError::Invalid(format!("{name} has no adjustable colour temperature."))
                 })?;
-            let mirek = kelvin_to_mirek(kelvin).clamp(
-                u32::from(schema.mirek_minimum),
-                u32::from(schema.mirek_maximum),
-            );
-            Some(u16::try_from(mirek).expect("clamped to a u16 range"))
+            Some(clamped_mirek(
+                kelvin,
+                schema.mirek_minimum,
+                schema.mirek_maximum,
+            ))
         }
     };
 
-    // Adjusting a light that is off means wanting to see it, unless told otherwise.
-    let adjusts = change.brightness.is_some() || mirek.is_some() || change.color.is_some();
-    let on = change.on.or(adjusts.then_some(true));
-    let update = LightUpdate {
-        on: on.map(|on| OnState { on }),
-        dimming: change.brightness.map(|brightness| Dimming { brightness }),
-        color_temperature: mirek.map(|mirek| MirekUpdate { mirek }),
-        color: change.color.map(|xy| ColorUpdate { xy }),
-        dynamics: change.transition_ms.map(|duration| Dynamics { duration }),
-    };
-    client.update_light(&light.id, &update).await?;
+    client
+        .update_light(&light.id, &settings.update(mirek))
+        .await?;
 
     Ok(SetLightResult {
         id: light.id.clone(),
         name: name.clone(),
-        on,
-        brightness: change.brightness,
+        on: settings.switched_on(),
+        brightness: settings.brightness,
         color_temperature_kelvin: mirek.map(mirek_to_kelvin),
-        color_xy: change.color.map(Into::into),
+        color_xy: settings.color.map(Into::into),
     })
 }
 
-/// A light name folded for lookup: case and accents ignored, so that "sejour"
-/// finds "Séjour".
-fn name_key(name: &str) -> String {
-    name.trim()
-        .nfd()
-        .filter(|c| !is_combining_mark(*c))
-        .collect::<String>()
-        .to_lowercase()
-}
+const LIGHT: Kind = Kind {
+    singular: "light",
+    plural: "lights",
+    list_tool: "list_lights",
+};
 
 /// Finds a light by id, or else by name.
-fn resolve<'a>(lights: &'a [Light], wanted: &str) -> Result<&'a Light, ToolError> {
-    if let Some(light) = lights.iter().find(|light| light.id == wanted) {
-        return Ok(light);
-    }
-    let wanted_key = name_key(wanted);
-    let named: Vec<_> = lights
-        .iter()
-        .filter(|light| name_key(&light.metadata.name) == wanted_key)
-        .collect();
-    match named.as_slice() {
-        [light] => Ok(light),
-        [] => {
-            let mut names: Vec<_> = lights.iter().map(|l| l.metadata.name.as_str()).collect();
-            names.sort_by_key(|name| name.to_lowercase());
-            Err(ToolError::Invalid(if names.is_empty() {
-                "The bridge has no lights.".to_owned()
-            } else {
-                format!(
-                    "No light is named {wanted:?}. Known lights: {}.",
-                    names.join(", ")
-                )
-            }))
-        }
-        several => {
-            let ids: Vec<_> = several.iter().map(|l| l.id.as_str()).collect();
-            Err(ToolError::Invalid(format!(
-                "Several lights are named {wanted:?} ({}): pass the id of the one to change.",
-                ids.join(", ")
-            )))
-        }
-    }
+pub(super) fn resolve<'a>(lights: &'a [Light], wanted: &str) -> Result<&'a Light, ToolError> {
+    lookup::resolve(
+        lights,
+        wanted,
+        |light| &light.id,
+        |light| &light.metadata.name,
+        &LIGHT,
+    )
 }
 
 #[cfg(test)]
@@ -482,7 +493,7 @@ mod tests {
         .unwrap();
         assert_eq!(change.light, "Desk lamp");
         assert_eq!(
-            change.color,
+            change.settings.color,
             Some(Xy {
                 x: 0.7006,
                 y: 0.2993
