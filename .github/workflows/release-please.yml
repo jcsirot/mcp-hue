@@ -34,7 +34,9 @@ jobs:
   # release build is called from here.
   binaries:
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    # The release exists even if updating the release pull request failed
+    # afterwards: build it anyway (the failure still shows on the run).
+    if: ${{ !cancelled() && needs.release-please.outputs.release_created == 'true' }}
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml

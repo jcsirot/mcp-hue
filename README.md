@@ -284,7 +284,9 @@ the GitHub release as a draft, then the `Release` workflow builds the binaries,
 tests the install script under systemd, attaches the files to the release and
 publishes it. If a build or test fails, the release stays a draft and the previous
 one remains the latest. Running `Release` by
-hand with a tag rebuilds the files of that release. Pull requests changing the build
+hand with the tag of a release left as a draft finishes it; a published release is
+never changed, so a fix ships as a new version. A draft finished after a newer
+release was published does not become the latest one. Pull requests changing the build
 or `deploy/` run the same build and test without publishing.
 
 Release Please needs the repository setting *Actions › General › Allow GitHub
