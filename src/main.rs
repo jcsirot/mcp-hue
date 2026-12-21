@@ -7,6 +7,7 @@ use anyhow::Context;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
@@ -15,8 +16,31 @@ use crate::{
     server::HueServer,
 };
 
+const USAGE: &str = "usage: hue-mcp [--version]\n\n\
+    hue-mcp is configured through environment variables, or a .env file in the \
+    working directory: see the README.";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => {}
+        ["--version" | "-V"] => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        ["--help" | "-h"] => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => anyhow::bail!("unexpected arguments {args:?}\n\n{USAGE}"),
+    }
+
     // Loaded before logging is set up, so that `.env` can also set `RUST_LOG`.
     let dotenv_warning = config::load_dotenv();
 
@@ -42,10 +66,14 @@ async fn main() -> anyhow::Result<()> {
     );
     let hue_server = HueServer::new(&config).context("cannot set up the Hue bridge client")?;
 
+    let stopping = CancellationToken::new();
     let service: StreamableHttpService<HueServer, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(hue_server.clone()),
         Default::default(),
-        StreamableHttpServerConfig::default().with_allowed_hosts(http.allowed_hosts()),
+        StreamableHttpServerConfig::default()
+            .with_allowed_hosts(http.allowed_hosts())
+            // Ends the open MCP streams at shutdown, which axum would wait for.
+            .with_cancellation_token(stopping.clone()),
     );
     let router = http::protect(
         axum::Router::new().nest_service(MCP_PATH, service),
@@ -90,19 +118,39 @@ async fn main() -> anyhow::Result<()> {
         Some(certificates) => {
             let listener = TlsListener::new(listener, certificates, http.allowed_clients.clone())?;
             axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown())
+                .with_graceful_shutdown(shutdown(stopping.clone()))
                 .await
         }
         None => {
             axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown())
+                .with_graceful_shutdown(shutdown(stopping.clone()))
                 .await
         }
     };
     served.context("HTTP server error")
 }
 
-async fn shutdown() {
+/// Resolves on Ctrl-C or SIGTERM (how systemd stops a service), after closing the
+/// MCP sessions through `stopping`.
+async fn shutdown(stopping: CancellationToken) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(err) => {
+                tracing::warn!("cannot watch for SIGTERM ({err}): only Ctrl-C stops the server");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutting down");
+    stopping.cancel();
 }
