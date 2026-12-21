@@ -57,9 +57,16 @@ impl AllowedClients {
     }
 
     pub fn allows(&self, address: IpAddr) -> bool {
-        // A dual-stack socket reports IPv4 clients as ::ffff:a.b.c.d.
+        // An IPv4 client may show up as ::ffff:a.b.c.d (dual-stack socket), and a
+        // range may be written either way: try both forms of the address.
         let address = address.to_canonical();
-        self.0.iter().any(|range| range.contains(address))
+        let mapped = match address {
+            IpAddr::V4(v4) => Some(IpAddr::V6(v4.to_ipv6_mapped())),
+            IpAddr::V6(_) => None,
+        };
+        self.0.iter().any(|range| {
+            range.contains(address) || mapped.is_some_and(|mapped| range.contains(mapped))
+        })
     }
 }
 
@@ -92,6 +99,17 @@ mod tests {
         assert!(clients.allows(ip("2001:db8:1::5")));
         assert!(!clients.allows(ip("2001:db9::1")));
         assert!(clients.allows(ip("::ffff:10.1.2.3")));
+    }
+
+    #[test]
+    fn matches_ranges_written_as_mapped_ipv4() {
+        let clients = clients(&["::ffff:192.0.2.0/120", "::ffff:198.51.100.7"]);
+        for allowed in ["192.0.2.42", "::ffff:192.0.2.42", "198.51.100.7"] {
+            assert!(clients.allows(ip(allowed)), "{allowed}");
+        }
+        for refused in ["192.0.3.1", "198.51.100.8", "2001:db8::1"] {
+            assert!(!clients.allows(ip(refused)), "{refused}");
+        }
     }
 
     #[test]

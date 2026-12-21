@@ -100,6 +100,8 @@ pub enum HttpConfigError {
         "{ACME_DOMAIN_ENV} needs {ACME_CACHE_ENV}, a directory keeping the certificate across restarts: without it, each start asks Let's Encrypt for a new one and soon hits its rate limits"
     )]
     AcmeWithoutCache,
+    #[error("{ACME_DOMAIN_ENV} names no domain: give the domain clients use, e.g. hue.example.org")]
+    AcmeWithoutDomain,
     #[error("invalid {ACME_STAGING_ENV} value {0:?}: use true or false")]
     InvalidStaging(String),
     #[error(
@@ -156,10 +158,13 @@ impl HttpConfig {
             }
         };
 
-        let acme = match get(ACME_DOMAIN_ENV) {
+        let acme = match get(ACME_DOMAIN_ENV).map(|domains| list(&domains)) {
             None => None,
+            Some(domains) if domains.is_empty() => {
+                return Err(HttpConfigError::AcmeWithoutDomain);
+            }
             Some(domains) => Some(AcmeSettings {
-                domains: list(&domains),
+                domains,
                 contact: get(ACME_CONTACT_ENV),
                 cache: get(ACME_CACHE_ENV)
                     .ok_or(HttpConfigError::AcmeWithoutCache)?
@@ -399,7 +404,11 @@ mod tests {
 
     #[test]
     fn rejects_inconsistent_acme_settings() {
-        let cases: [(&[(&str, &str)], HttpConfigError); 3] = [
+        let cases: [(&[(&str, &str)], HttpConfigError); 4] = [
+            (
+                &[(ACME_DOMAIN_ENV, " , "), (ACME_CACHE_ENV, "/tmp/acme")],
+                HttpConfigError::AcmeWithoutDomain,
+            ),
             (
                 &[(ACME_DOMAIN_ENV, "hue.example.org")],
                 HttpConfigError::AcmeWithoutCache,
