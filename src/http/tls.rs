@@ -83,24 +83,38 @@ impl TlsListener {
         let (sender, incoming) = mpsc::channel(MAX_PENDING_HANDSHAKES);
         let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
         tokio::spawn(async move {
-            while !sender.is_closed() {
-                let Ok(permit) = pending.clone().acquire_owned().await else {
-                    return;
+            // Every wait also watches for the listener being dropped, so that the
+            // socket is released at shutdown rather than at the next connection.
+            loop {
+                let permit = tokio::select! {
+                    _ = sender.closed() => return,
+                    permit = pending.clone().acquire_owned() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => return,
+                    },
                 };
-                let (stream, peer) = match tcp.accept().await {
+                let accepted = tokio::select! {
+                    _ = sender.closed() => return,
+                    accepted = tcp.accept() => accepted,
+                };
+                let (stream, peer) = match accepted {
                     Ok(accepted) => accepted,
                     Err(err) => {
                         // Typically out of file descriptors: back off, then retry.
                         tracing::warn!("cannot accept a connection: {err}");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
+                        tokio::select! {
+                            _ = sender.closed() => return,
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                        }
                     }
                 };
                 let (acceptor, sender) = (acceptor.clone(), sender.clone());
                 tokio::spawn(async move {
+                    // The permit is held until axum takes the connection, so that
+                    // it also bounds connections waiting to be handed over.
+                    let _permit = permit;
                     let handshake =
                         tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
-                    drop(permit);
                     match handshake {
                         Ok(Ok(stream)) => {
                             let _ = sender.send((stream, peer)).await;
@@ -224,6 +238,28 @@ mod tests {
             server_config(&mismatched),
             Err(TlsError::Unusable(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_listener_releases_the_port() {
+        let (files, _) = self_signed_files();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = TlsListener::new(tcp, Arc::new(server_config(&files).unwrap())).unwrap();
+        tokio::task::yield_now().await; // lets the accept task start waiting
+        drop(listener);
+
+        // Without a new connection to wake it, the accept task must still stop.
+        let rebound = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match TcpListener::bind(addr).await {
+                    Ok(listener) => return listener,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await;
+        assert!(rebound.is_ok(), "the port stayed bound");
     }
 
     /// A client trusting only `cert_pem`, over the same TLS stack as the server.

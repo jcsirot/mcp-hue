@@ -52,7 +52,7 @@ is loaded if present; real environment variables take precedence.
 | `HUE_MCP_BIND` | `127.0.0.1:8080` | Listen address of the MCP server (`ip:port`). |
 | `HUE_MCP_TLS_CERT` | — | PEM file with the server certificate chain. Set with `HUE_MCP_TLS_KEY` to serve HTTPS. |
 | `HUE_MCP_TLS_KEY` | — | PEM file with the server private key. |
-| `HUE_MCP_TOKEN` | — | Bearer token clients must send (at least 32 characters). Secret: do not commit it. |
+| `HUE_MCP_TOKEN` | — | Bearer token clients must send: at least 32 printable ASCII characters, no spaces. Secret: do not commit it. |
 | `HUE_MCP_ALLOWED_HOSTS` | — | Host names clients use to reach the server, comma-separated (e.g. `hue.lan,192.168.1.20`). `localhost`, `127.0.0.1` and `::1` are always accepted. |
 | `RUST_LOG` | `info` | Log level. |
 

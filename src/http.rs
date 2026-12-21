@@ -58,6 +58,10 @@ pub enum HttpConfigError {
     )]
     ShortToken(usize),
     #[error(
+        "{TOKEN_ENV} holds characters an HTTP header cannot carry as is: use printable ASCII without spaces, e.g. the output of `openssl rand -base64 32`"
+    )]
+    UnsendableToken,
+    #[error(
         "{BIND_ENV}={bind} accepts connections from other machines, which needs {}. Set them (see the README), or listen on 127.0.0.1",
         .missing.join(", ")
     )]
@@ -106,8 +110,12 @@ impl HttpConfig {
         };
 
         let token = match get(TOKEN_ENV) {
-            Some(token) if token.chars().count() < MIN_TOKEN_LEN => {
-                return Err(HttpConfigError::ShortToken(token.chars().count()));
+            // Clients send it in a header: anything else could never match.
+            Some(token) if !token.bytes().all(|byte| byte.is_ascii_graphic()) => {
+                return Err(HttpConfigError::UnsendableToken);
+            }
+            Some(token) if token.len() < MIN_TOKEN_LEN => {
+                return Err(HttpConfigError::ShortToken(token.len()));
             }
             token => token.map(BearerToken::new),
         };
@@ -256,6 +264,19 @@ mod tests {
         let message = format!("{err} {err:?}");
         assert!(!message.contains("short-secret"), "{message}");
         assert!(message.contains("12 characters"), "{message}");
+    }
+
+    #[test]
+    fn rejects_tokens_a_header_cannot_carry_without_echoing_them() {
+        for token in [
+            "ééééééééééééééééééééééééééééééééé",
+            "0123456789abcdef\n0123456789abcdef",
+            "0123456789abcdef 0123456789abcdef",
+        ] {
+            let err = config(&[(TOKEN_ENV, token)]).unwrap_err();
+            assert_eq!(err, HttpConfigError::UnsendableToken, "{token:?}");
+            assert!(!err.to_string().contains("0123456789abcdef"));
+        }
     }
 
     #[test]
