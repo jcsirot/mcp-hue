@@ -13,9 +13,10 @@ over the Streamable HTTP transport:
 | `bridge_status` | Diagnoses the connection to the bridge: reachable, where the address came from, key accepted, name, model, id and version. |
 | `list_lights` | Lists the lights with their id, name and state (on/off, brightness, colour temperature, colour as CIE xy, as `#RRGGBB` and as an approximate name such as `orange` or `warm white`) and what each one supports. |
 | `set_light` | Changes one light, given by id or name: on/off, brightness, colour temperature in kelvin or colour as `#RRGGBB`, with an optional transition. |
+| `list_groups` | Lists `All lights` (every light), then the rooms and zones, with whether their lights are on, their average brightness and the lights they contain. |
+| `set_group` | Changes every light of a room, a zone or the whole home (`all`) at once, with the same settings as `set_light`. |
 
-Rooms, zones and scenes, TLS and authentication of the MCP server itself are still
-to be done.
+Scenes, TLS and authentication of the MCP server itself are still to be done.
 
 ### Light control
 
@@ -24,6 +25,16 @@ refuses a colour, a plug refuses a brightness. Colour temperatures are clamped t
 the light's range, and the value actually applied is returned. Setting a
 brightness, colour or colour temperature also turns the light on, unless `on` is
 set to `false`. Colours only set the hue; the intensity comes from `brightness`.
+
+### Rooms, zones and the whole home
+
+`set_group` sends a single command to the bridge for the whole group, so every
+light changes at the same time. A setting is refused only when no light of the
+group supports it; lights that cannot follow part of it (a plug given a colour)
+apply what they can and are listed in `lights_partly_changed`. Colour temperatures
+are clamped to the widest range of the group, then each light to its own. Rooms
+and zones are found by id or by name, ignoring case and accents; `all` (or
+`All lights`) names every light, unless a room or zone is called that.
 
 ## Configuration
 

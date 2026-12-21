@@ -3,6 +3,7 @@
 mod client;
 pub mod color_names;
 pub mod discovery;
+pub mod groups;
 pub mod lights;
 #[cfg(test)]
 pub mod testing;

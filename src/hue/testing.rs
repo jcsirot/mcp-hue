@@ -31,6 +31,50 @@ pub const LIGHTS_BODY: &str = r#"{"errors":[],"data":[
    "on":{"on":false},"mode":"normal"}
 ]}"#;
 
+/// Ids of the rooms, zones and home of the fake bridge, and of their grouped lights.
+pub const LIVING_ROOM: &str = "a1000000-0000-4000-8000-000000000001";
+pub const EVENING_ZONE: &str = "a2000000-0000-4000-8000-000000000002";
+pub const HOME: &str = "a3000000-0000-4000-8000-000000000003";
+pub const LIVING_ROOM_LIGHTS: &str = "b1000000-0000-4000-8000-000000000001";
+pub const EVENING_ZONE_LIGHTS: &str = "b2000000-0000-4000-8000-000000000002";
+pub const HOME_LIGHTS: &str = "b3000000-0000-4000-8000-000000000003";
+
+/// One device per light. The hallway device is in no room.
+const DEVICES_BODY: &str = r#"{"errors":[],"data":[
+  {"id":"d1000000-0000-4000-8000-000000000001","type":"device","metadata":{"name":"Desk lamp"},
+   "services":[{"rid":"3f1c2a8e-5b4d-4c1e-9a7f-0d2b6e8c4a11","rtype":"light"},{"rid":"e1000000-0000-4000-8000-000000000001","rtype":"zigbee_connectivity"}]},
+  {"id":"d2000000-0000-4000-8000-000000000002","type":"device","metadata":{"name":"Hallway"},
+   "services":[{"rid":"7a9e4b2c-1d3f-4e5a-8b6c-2f4d6a8c0e22","rtype":"light"}]},
+  {"id":"d3000000-0000-4000-8000-000000000003","type":"device","metadata":{"name":"Plug"},
+   "services":[{"rid":"c2e4a6b8-0d1f-4a3c-9e5b-7d9f1b3d5f33","rtype":"light"}]}
+]}"#;
+
+/// A room holding the desk lamp and the plug.
+const ROOMS_BODY: &str = r#"{"errors":[],"data":[
+  {"id":"a1000000-0000-4000-8000-000000000001","type":"room","metadata":{"name":"Living room","archetype":"living_room"},
+   "children":[{"rid":"d1000000-0000-4000-8000-000000000001","rtype":"device"},{"rid":"d3000000-0000-4000-8000-000000000003","rtype":"device"}],
+   "services":[{"rid":"b1000000-0000-4000-8000-000000000001","rtype":"grouped_light"}]}
+]}"#;
+
+/// A zone holding the desk lamp and the hallway.
+const ZONES_BODY: &str = r#"{"errors":[],"data":[
+  {"id":"a2000000-0000-4000-8000-000000000002","type":"zone","metadata":{"name":"Soirée","archetype":"other"},
+   "children":[{"rid":"3f1c2a8e-5b4d-4c1e-9a7f-0d2b6e8c4a11","rtype":"light"},{"rid":"7a9e4b2c-1d3f-4e5a-8b6c-2f4d6a8c0e22","rtype":"light"}],
+   "services":[{"rid":"b2000000-0000-4000-8000-000000000002","rtype":"grouped_light"}]}
+]}"#;
+
+const HOME_BODY: &str = r#"{"errors":[],"data":[
+  {"id":"a3000000-0000-4000-8000-000000000003","type":"bridge_home",
+   "children":[{"rid":"a1000000-0000-4000-8000-000000000001","rtype":"room"},{"rid":"d2000000-0000-4000-8000-000000000002","rtype":"device"}],
+   "services":[{"rid":"b3000000-0000-4000-8000-000000000003","rtype":"grouped_light"}]}
+]}"#;
+
+const GROUPED_LIGHTS_BODY: &str = r#"{"errors":[],"data":[
+  {"id":"b1000000-0000-4000-8000-000000000001","type":"grouped_light","on":{"on":true},"dimming":{"brightness":79.84}},
+  {"id":"b2000000-0000-4000-8000-000000000002","type":"grouped_light","on":{"on":true},"dimming":{"brightness":79.84}},
+  {"id":"b3000000-0000-4000-8000-000000000003","type":"grouped_light","on":{"on":true},"dimming":{"brightness":79.84}}
+]}"#;
+
 pub async fn fake_bridge() -> MockServer {
     let server = MockServer::start().await;
     mount_bridge(&server).await;
@@ -59,19 +103,32 @@ async fn mount_bridge(server: &MockServer) {
         )
         .mount(server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/clip/v2/resource/light"))
-        .and(header("hue-application-key", VALID_KEY))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(LIGHTS_BODY, "application/json"))
-        .mount(server)
-        .await;
+    for (rtype, body) in [
+        ("light", LIGHTS_BODY),
+        ("device", DEVICES_BODY),
+        ("room", ROOMS_BODY),
+        ("zone", ZONES_BODY),
+        ("bridge_home", HOME_BODY),
+        ("grouped_light", GROUPED_LIGHTS_BODY),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/clip/v2/resource/{rtype}")))
+            .and(header("hue-application-key", VALID_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(server)
+            .await;
+    }
     Mock::given(method("PUT"))
-        .and(path_regex("^/clip/v2/resource/light/[0-9a-f-]+$"))
+        .and(path_regex(
+            "^/clip/v2/resource/(light|grouped_light)/[0-9a-f-]+$",
+        ))
         .and(header("hue-application-key", VALID_KEY))
         .respond_with(|request: &Request| {
-            let id = request.url.path().rsplit('/').next().unwrap_or_default();
+            let mut segments = request.url.path().rsplit('/');
+            let id = segments.next().unwrap_or_default();
+            let rtype = segments.next().unwrap_or_default();
             ResponseTemplate::new(200).set_body_raw(
-                format!(r#"{{"data":[{{"rid":"{id}","rtype":"light"}}],"errors":[]}}"#),
+                format!(r#"{{"data":[{{"rid":"{id}","rtype":"{rtype}"}}],"errors":[]}}"#),
                 "application/json",
             )
         })
