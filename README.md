@@ -13,7 +13,7 @@ over the Streamable HTTP transport:
 | `bridge_status` | Diagnoses the connection to the bridge: reachable, where the address came from, key accepted, name, model, id and version. |
 | `list_lights` | Lists the lights with their id, name and state (on/off, brightness, colour temperature, colour as CIE xy, as `#RRGGBB` and as an approximate name such as `orange` or `warm white`) and what each one supports. |
 | `set_light` | Changes one light, given by id or name: on/off, brightness, colour temperature in kelvin or colour as `#RRGGBB`, with an optional transition. |
-| `list_groups` | Lists `All lights` (every light), then the rooms and zones, with whether their lights are on, their average brightness and the lights they contain. |
+| `list_groups` | Lists `All lights` (every light), then the rooms and zones, with whether their lights are on, their average brightness and the lights they contain. The average is computed by the bridge from the lights that are on; lights that are off are ignored, even if they remember a brightness. |
 | `set_group` | Changes every light of a room, a zone or the whole home (`all`) at once, with the same settings as `set_light`. |
 
 The MCP server can serve HTTPS, with its own certificate or one it gets from
@@ -25,9 +25,20 @@ Scenes are not supported yet.
 
 `set_light` checks what the light supports before sending anything: a white bulb
 refuses a colour, a plug refuses a brightness. Colour temperatures are clamped to
-the light's range, and the value actually applied is returned. Setting a
+the light's range, and the value actually sent is returned. Setting a
 brightness, colour or colour temperature also turns the light on, unless `on` is
 set to `false`. Colours only set the hue; the intensity comes from `brightness`.
+
+In the results of `set_light` and `set_group`, the top-level `on`, `brightness`,
+`color_temperature_kelvin` and `color_xy` are what was requested, null when not part
+of the request. `state` is what the bridge reports afterwards: the state of the light,
+or for a group whether it is on, its average brightness and the state of each light
+(never a common colour, since lights can differ). The server waits for the transition,
+up to about two seconds, then reads until the state is stable. `state_settled` is
+`false` when the requested on/off state and brightness could not be confirmed in that
+time (long transition, light not responding); `state` is then the last one read, or
+null if none could be read. Colours are not checked, since a light replaces one it
+cannot show by the nearest it can.
 
 ### Rooms, zones and the whole home
 

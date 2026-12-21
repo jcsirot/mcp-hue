@@ -55,6 +55,8 @@ enough to use it from claude.ai. Scenes and OAuth are not implemented.
   validation, lookup of a light by id or name, capability checks.
 - `src/server/groups.rs`: the `list_groups` and `set_group` tools: rooms, zones and the
   whole home (`all`), changed through their grouped light.
+- `src/server/readback.rs`: reads the state back after a change, waiting for the
+  transition within a time limit; never fails, since the change went through.
 - `src/server/lookup.rs`: lookup by id or by name (case and accents ignored), shared
   by lights and groups.
 - `src/hue/client.rs`: `HueClient`, the HTTPS client for the bridge, its generic
@@ -69,8 +71,9 @@ enough to use it from claude.ai. Scenes and OAuth are not implemented.
 - `src/hue/color_names.rs`: approximate English names for a `#RRGGBB` colour (nearest
   entry of a small table on the HSV wheel) or for a white's colour temperature.
 - `src/hue/testing.rs` (test only): a fake bridge built on `wiremock` with three lights
-  (colour, white ambiance, plug), a room, a zone and the home, plus helpers such as
-  `received_updates`.
+  (colour, white ambiance, plug), a room, a zone and the home. Updates change the
+  state it reports, after a delay or not at all with `fake_bridge_with`. Has helpers
+  such as `received_updates`.
 
 - `deploy/`: `hue-mcp.service` (hardened systemd unit, `DynamicUser`, state in
   `/var/lib/hue-mcp`), `hue-mcp.env.example` (template of `/etc/hue-mcp/hue-mcp.env`)

@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ToolError,
-    lights::{ColorXy, Settings, clamped_mirek},
+    lights::{ColorXy, LightState, Settings, clamped_mirek},
     lookup::{self, Kind, name_key},
+    readback::{follows, read_back},
 };
 use crate::hue::{
     HueClient,
@@ -52,8 +53,9 @@ pub struct GroupState {
     pub kind: GroupKind,
     /// Whether at least one light of the group is on.
     pub on: bool,
-    /// Average brightness in percent of the dimmable lights that are on. Null when
-    /// none of them is on, or if no light of the group can dim.
+    /// Average brightness in percent, computed by the bridge from the lights that are
+    /// on. Lights that are off are ignored, even if they remember a brightness. Null
+    /// when no dimmable light is on, or if no light of the group can dim.
     pub brightness: Option<f64>,
     /// Names of the lights of the group, sorted.
     pub lights: Vec<String>,
@@ -71,6 +73,7 @@ struct Group {
 }
 
 /// Everything about the groups of the bridge, read at once.
+#[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
     groups: Vec<Group>,
     lights: Vec<Light>,
@@ -257,19 +260,43 @@ pub struct SetGroupResult {
     pub id: String,
     /// Name of the group that was changed.
     pub name: String,
-    /// Whether the lights were turned on (`true`) or off (`false`); null if left as they were.
+    /// Requested: whether the lights were turned on (`true`) or off (`false`). Null if
+    /// not part of the request; see `state` for what the lights show.
     pub on: Option<bool>,
-    /// Brightness sent to the lights, in percent.
+    /// Requested: brightness sent to the lights, in percent. Null if not part of the request.
     pub brightness: Option<f64>,
-    /// Colour temperature sent to the lights, in kelvin, after clamping to their range.
+    /// Requested: colour temperature sent to the lights, in kelvin, after clamping to
+    /// their range. Null if not part of the request.
     pub color_temperature_kelvin: Option<u32>,
-    /// Colour sent to the lights, as CIE xy coordinates.
+    /// Requested: colour sent to the lights, as CIE xy coordinates. Null if not part of
+    /// the request.
     pub color_xy: Option<ColorXy>,
     /// Names of the lights of the group.
     pub lights: Vec<String>,
     /// Lights of the group that cannot apply every requested setting (e.g. a plug
     /// given a colour). They apply what they can, such as turning on.
     pub lights_partly_changed: Vec<String>,
+    /// Actual state of the group, read from the bridge after the change. Null if it
+    /// could not be read; the change was accepted all the same.
+    pub state: Option<ActualGroupState>,
+    /// Whether `state` is stable, every light having the on/off state and brightness
+    /// requested (as far as it can dim). When false, `state` may be outdated or
+    /// halfway through a transition, or a light may not respond: call `list_lights`
+    /// later for the final state.
+    pub state_settled: bool,
+}
+
+/// What the lights of a group show. Colours are only given light by light, since
+/// they can differ.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct ActualGroupState {
+    /// Whether at least one light of the group is on.
+    pub on: bool,
+    /// Average brightness in percent, as in `list_groups`: lights that are off are
+    /// ignored. Null when no dimmable light is on.
+    pub brightness: Option<f64>,
+    /// State of each light of the group, sorted by name.
+    pub lights: Vec<LightState>,
 }
 
 pub async fn apply(client: &HueClient, change: &GroupChange) -> Result<SetGroupResult, ToolError> {
@@ -333,6 +360,25 @@ pub async fn apply(client: &HueClient, change: &GroupChange) -> Result<SetGroupR
         .update_grouped_light(grouped_light, &settings.update(mirek))
         .await?;
 
+    let read = read_back(
+        settings.transition_ms,
+        || async {
+            let (lights, grouped_lights) =
+                tokio::try_join!(client.lights(), client.grouped_lights())?;
+            // The rooms and zones themselves have not changed.
+            Ok(Snapshot {
+                groups: Vec::new(),
+                lights,
+                grouped_lights,
+            })
+        },
+        |read| {
+            let lights = read.members(group);
+            lights.len() == members.len() && lights.iter().all(|light| follows(light, settings))
+        },
+    )
+    .await;
+
     Ok(SetGroupResult {
         id: group.id.clone(),
         name: name.clone(),
@@ -345,6 +391,15 @@ pub async fn apply(client: &HueClient, change: &GroupChange) -> Result<SetGroupR
             .map(|light| light.metadata.name.clone())
             .collect(),
         lights_partly_changed: partly,
+        state: read.state.map(|read| {
+            let GroupState { on, brightness, .. } = read.state(group);
+            ActualGroupState {
+                on,
+                brightness,
+                lights: read.members(group).into_iter().map(Into::into).collect(),
+            }
+        }),
+        state_settled: read.settled,
     })
 }
 

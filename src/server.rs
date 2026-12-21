@@ -3,6 +3,7 @@
 mod groups;
 mod lights;
 mod lookup;
+mod readback;
 
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
@@ -502,7 +503,7 @@ impl HueServer {
     }
 
     #[tool(
-        description = "Change one light: turn it on or off, set its brightness, its white colour temperature or its colour, optionally with a transition. The light is given by id or by name, as listed by list_lights.",
+        description = "Change one light: turn it on or off, set its brightness, its white colour temperature or its colour, optionally with a transition. The light is given by id or by name, as listed by list_lights. The top-level settings of the result are what was requested; `state` is what the light shows afterwards, final only if `state_settled` is true.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -523,7 +524,7 @@ impl HueServer {
         .map(Json)
     }
     #[tool(
-        description = "List the rooms and zones of the Hue bridge, plus `All lights` (every light), with whether their lights are on, their average brightness and the lights they contain.",
+        description = "List the rooms and zones of the Hue bridge, plus `All lights` (every light), with whether their lights are on, their average brightness and the lights they contain. The average comes from the bridge and only counts lights that are on: a light that is off is ignored, even if it remembers a brightness.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_groups(&self) -> Result<Json<groups::GroupList>, String> {
@@ -533,7 +534,7 @@ impl HueServer {
     }
 
     #[tool(
-        description = "Change every light of a room, a zone or the whole home at once: turn them on or off, set their brightness, white colour temperature or colour, optionally with a transition. The group is given by id or name, as listed by list_groups, or `all` for every light.",
+        description = "Change every light of a room, a zone or the whole home at once: turn them on or off, set their brightness, white colour temperature or colour, optionally with a transition. The group is given by id or name, as listed by list_groups, or `all` for every light. The top-level settings of the result are what was requested; `state` is what each light shows afterwards, final only if `state_settled` is true.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -583,9 +584,9 @@ mod tests {
     use crate::hue::{
         ClientOptions,
         testing::{
-            DESK_LAMP, EVENING_ZONE_LIGHTS, HALLWAY, HOME, HOME_LIGHTS, LIVING_ROOM,
-            LIVING_ROOM_LIGHTS, VALID_KEY, closed_port_url, fake_bridge, received_updates,
-            stoppable_fake_bridge,
+            AfterUpdate, DESK_LAMP, EVENING_ZONE_LIGHTS, HALLWAY, HOME, HOME_LIGHTS, LIVING_ROOM,
+            LIVING_ROOM_LIGHTS, VALID_KEY, closed_port_url, fake_bridge, fake_bridge_with,
+            received_updates, stoppable_fake_bridge,
         },
     };
     use groups::{GroupKind, SetGroupParams};
@@ -1328,6 +1329,171 @@ mod tests {
             assert!(err.contains(expected), "{params:?}: {err}");
         }
         assert!(received_updates(&bridge).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_light_reports_the_state_read_back() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let result = set_light(
+            &server,
+            SetLightParams {
+                brightness: Some(60.0),
+                ..set("Hallway")
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.brightness, Some(60.0));
+        assert!(result.state_settled);
+        let state = result.state.unwrap();
+        assert!(state.on);
+        // The bridge stores brightness in steps.
+        assert_eq!(state.brightness, Some(60.1));
+        assert_eq!(state.color_temperature_kelvin, Some(2732));
+    }
+
+    #[tokio::test]
+    async fn set_light_on_a_plug_has_no_brightness() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let result = set_light(
+            &server,
+            SetLightParams {
+                on: Some(true),
+                ..set("Plug")
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.state_settled);
+        let state = result.state.unwrap();
+        assert_eq!((state.on, state.brightness), (true, None));
+        assert!(state.color_xy.is_none() && state.color_temperature_kelvin.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_outdated_state_is_read_again() {
+        let bridge = fake_bridge_with(AfterUpdate {
+            delay: Duration::from_millis(800),
+            ..AfterUpdate::default()
+        })
+        .await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let result = set_light(
+            &server,
+            SetLightParams {
+                on: Some(false),
+                ..set("Desk lamp")
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.state_settled);
+        assert!(!result.state.unwrap().on);
+    }
+
+    #[tokio::test]
+    async fn a_long_transition_is_reported_as_not_settled() {
+        let bridge = fake_bridge_with(AfterUpdate {
+            delay: Duration::from_secs(10),
+            ..AfterUpdate::default()
+        })
+        .await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let started = std::time::Instant::now();
+        let result = set_light(
+            &server,
+            SetLightParams {
+                brightness: Some(10.0),
+                transition_ms: Some(10_000),
+                ..set("Desk lamp")
+            },
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!result.state_settled);
+        assert_eq!(result.state.unwrap().brightness, Some(79.8));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_back_does_not_fail_the_change() {
+        let bridge = fake_bridge_with(AfterUpdate {
+            reads_fail: true,
+            ..AfterUpdate::default()
+        })
+        .await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let light = set_light(
+            &server,
+            SetLightParams {
+                on: Some(true),
+                ..set("Plug")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((light.on, light.state), (Some(true), None));
+        assert!(!light.state_settled);
+        // Sent once: a failed read must not repeat the change.
+        assert_eq!(received_updates(&bridge).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn turning_a_mixed_group_on_reports_each_light() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let result = set_group(
+            &server,
+            SetGroupParams {
+                on: Some(true),
+                ..group("all")
+            },
+        )
+        .await
+        .unwrap();
+
+        // Only `on` was requested.
+        assert_eq!((result.on, result.brightness), (Some(true), None));
+        assert!(result.color_xy.is_none() && result.color_temperature_kelvin.is_none());
+        assert!(result.state_settled);
+        let state = result.state.unwrap();
+        assert!(state.on);
+        // Average of 79.84 and 50: the plug cannot dim.
+        assert_eq!(state.brightness, Some(64.9));
+        let lights: Vec<_> = state
+            .lights
+            .iter()
+            .map(|l| (l.name.as_str(), l.on, l.brightness, l.color_name.as_deref()))
+            .collect();
+        assert_eq!(
+            lights,
+            [
+                ("Desk lamp", true, Some(79.8), Some("light pink")),
+                ("Hallway", true, Some(50.0), Some("warm white")),
+                ("Plug", true, None, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_with_a_plug_settles_at_the_requested_brightness() {
+        let bridge = fake_bridge().await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        let result = set_group(
+            &server,
+            SetGroupParams {
+                brightness: Some(60.0),
+                ..group("Living room")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.lights_partly_changed, ["Plug"]);
+        assert!(result.state_settled);
+        assert_eq!(result.state.unwrap().brightness, Some(60.1));
     }
 
     #[tokio::test]
