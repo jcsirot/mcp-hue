@@ -17,13 +17,23 @@ that controls a Philips Hue bridge. It serves MCP over the Streamable HTTP trans
 for the user-facing configuration.
 
 Current tools: `ping`, `bridge_status`, `list_lights`, `set_light`, `list_groups` and
-`set_group`. Scenes, TLS and authentication of the MCP server itself are not
-implemented yet.
+`set_group`. The server can serve HTTPS and require a bearer token. Scenes and
+OAuth (access from the Internet) are not implemented yet.
 
 ## Layout
 
-- `src/main.rs`: entry point. Loads `.env`, sets up logging, reads `HUE_MCP_BIND`,
-  builds the `HueServer` and serves it with axum.
+- `src/main.rs`: entry point. Loads `.env`, sets up logging, reads the HTTP and Hue
+  configurations, builds the `HueServer` and serves it with axum, over TLS when set.
+- `src/http.rs`: `HttpConfig` (`HUE_MCP_BIND`, `HUE_MCP_TLS_CERT`, `HUE_MCP_TLS_KEY`,
+  `HUE_MCP_TOKEN`, `HUE_MCP_ALLOWED_HOSTS`), which refuses a non-loopback bind
+  without TLS, token and allowed hosts, and `protect`, which puts a router behind
+  the token.
+- `src/http/auth.rs`: `BearerToken` (secret, hidden from `Debug`, compared in
+  constant time) and the middleware answering `401` with a `WWW-Authenticate`
+  challenge.
+- `src/http/tls.rs`: loading of the PEM certificate and key into a rustls
+  `ServerConfig` (errors never quote the files), and `TlsListener`, an axum
+  `Listener` running each handshake in its own task with a timeout.
 - `src/config.rs`: `Config` read from environment variables (`HUE_BRIDGE_HOST`,
   `HUE_APP_KEY`, `HUE_BRIDGE_ID`). `Config::from_lookup` takes a lookup closure so tests
   never touch the real environment. `AppKey` wraps the secret and hides it from `Debug`.
@@ -70,12 +80,14 @@ before committing. Keep CI on Ubuntu runners only: do not add Windows or macOS j
 
 ## Conventions
 
-- **Secrets**: the application key must never appear in logs, error messages, `Debug`
-  output or tool results. Keep it in `AppKey` and only call `expose()` where the key is
-  actually sent to the bridge. Never commit `.env`. Tests check this
+- **Secrets**: the application key, the bearer token and the TLS private key must
+  never appear in logs, error messages, `Debug` output or tool results. Keep the key
+  in `AppKey` and only call `expose()` where it is actually sent to the bridge; keep
+  the token in `BearerToken`. Never commit `.env`. Tests check this
   (`debug_output_never_contains_the_key`, `errors_never_contain_the_key`,
-  `status_never_contains_the_key`); add similar
-  tests when you add code paths that handle the key.
+  `status_never_contains_the_key`, `debug_output_never_contains_the_token`,
+  `errors_never_quote_the_key_file`); add similar tests when you add code paths
+  that handle a secret.
 - **Bridge trust**: the HTTP client only trusts the embedded Hue root CAs and does not
   follow redirects. Do not loosen certificate checks; a discovered bridge must present a
   certificate matching its announced id.
@@ -91,8 +103,9 @@ before committing. Keep CI on Ubuntu runners only: do not add Windows or macOS j
   need real hardware or the network: use `hue::testing::fake_bridge()` and inject fakes
   instead of calling mDNS. Async tests use `#[tokio::test]`.
 - **Comments**: explain why, not what. Keep them short.
-- **Security default**: the server binds to loopback by default because there is no TLS
-  or authentication yet. Keep that default until both exist.
+- **Security default**: the server binds to loopback by default, and `HttpConfig`
+  refuses any other address unless TLS, a bearer token and the allowed host names
+  are all set. Keep both rules; never disable rmcp's `Host` validation.
 
 ## Git and pull requests
 

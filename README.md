@@ -16,7 +16,9 @@ over the Streamable HTTP transport:
 | `list_groups` | Lists `All lights` (every light), then the rooms and zones, with whether their lights are on, their average brightness and the lights they contain. |
 | `set_group` | Changes every light of a room, a zone or the whole home (`all`) at once, with the same settings as `set_light`. |
 
-Scenes, TLS and authentication of the MCP server itself are still to be done.
+The MCP server can serve HTTPS and require a bearer token (see
+[Exposing the server](#exposing-the-server)). Scenes and access from the Internet
+(OAuth) are still to be done.
 
 ### Light control
 
@@ -48,13 +50,63 @@ is loaded if present; real environment variables take precedence.
 | `HUE_APP_KEY` | — | Hue application key. Secret: do not commit it. |
 | `HUE_BRIDGE_ID` | — | Bridge id (e.g. `ecb5fafffe13af9c`). When set, the bridge certificate must match it, and mDNS discovery only keeps that bridge. |
 | `HUE_MCP_BIND` | `127.0.0.1:8080` | Listen address of the MCP server (`ip:port`). |
+| `HUE_MCP_TLS_CERT` | — | PEM file with the server certificate chain. Set with `HUE_MCP_TLS_KEY` to serve HTTPS. |
+| `HUE_MCP_TLS_KEY` | — | PEM file with the server private key. |
+| `HUE_MCP_TOKEN` | — | Bearer token clients must send (at least 32 characters). Secret: do not commit it. |
+| `HUE_MCP_ALLOWED_HOSTS` | — | Host names clients use to reach the server, comma-separated (e.g. `hue.lan,192.168.1.20`). `localhost`, `127.0.0.1` and `::1` are always accepted. |
 | `RUST_LOG` | `info` | Log level. |
 
 Without `HUE_APP_KEY`, the server still starts; `bridge_status` then reports that
 the key is missing.
 
-As long as there is neither TLS nor authentication, do not expose the MCP server
-beyond the loopback interface.
+### Exposing the server
+
+On a loopback address the server can run as is. To listen on another address,
+such as `0.0.0.0:8443` on a home server, TLS, a token and the allowed host names
+are required: the server refuses to start otherwise.
+
+1. Create a token:
+
+   ```bash
+   openssl rand -base64 32
+   ```
+
+2. Create a certificate for the name and address clients will use. For the local
+   network, a self-signed one does (replace the name and address):
+
+   ```bash
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+     -pkeyopt ec_param_enc:named_curve -nodes -days 825 \
+     -keyout key.pem -out cert.pem -subj "/CN=hue.lan" \
+     -addext "subjectAltName=DNS:hue.lan,IP:192.168.1.20"
+   ```
+
+   Keep `key.pem` readable by the server's user only (`chmod 600 key.pem`). The
+   `named_curve` option matters with the LibreSSL `openssl` of macOS, which
+   otherwise writes a key the server cannot read.
+
+3. Set the variables:
+
+   ```bash
+   HUE_MCP_BIND=0.0.0.0:8443
+   HUE_MCP_TLS_CERT=/path/to/cert.pem
+   HUE_MCP_TLS_KEY=/path/to/key.pem
+   HUE_MCP_TOKEN=<the token>
+   HUE_MCP_ALLOWED_HOSTS=hue.lan,192.168.1.20
+   ```
+
+4. Configure the client with the URL and the token, for example with Claude Code:
+
+   ```bash
+   claude mcp add --transport http hue https://hue.lan:8443/mcp --header "Authorization: Bearer <the token>"
+   ```
+
+   A self-signed certificate must be trusted by the client. For Node.js-based
+   clients such as Claude Code, point `NODE_EXTRA_CA_CERTS` at `cert.pem`.
+
+Requests without the right token get a `401`. Requests whose `Host` header is not
+in the allowed list are rejected, which protects against DNS rebinding. The token
+is never written to the logs.
 
 ### Bridge discovery
 
@@ -99,7 +151,7 @@ never written to the logs nor returned by the tools.
 cargo run
 ```
 
-The server listens on `http://127.0.0.1:8080/mcp`.
+The server listens on `http://127.0.0.1:8080/mcp` (or `https://` when TLS is set).
 
 ## Development
 

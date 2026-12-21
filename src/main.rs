@@ -1,8 +1,9 @@
 mod config;
+mod http;
 mod hue;
 mod server;
 
-use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::Context;
 use rmcp::transport::streamable_http_server::{
@@ -10,13 +11,11 @@ use rmcp::transport::streamable_http_server::{
 };
 use tracing_subscriber::EnvFilter;
 
-use crate::{config::Config, server::HueServer};
-
-/// Environment variable holding the listen address (`ip:port`).
-const BIND_ENV: &str = "HUE_MCP_BIND";
-/// Loopback only by default: there is no TLS or authentication yet.
-const DEFAULT_BIND: &str = "127.0.0.1:8080";
-const MCP_PATH: &str = "/mcp";
+use crate::{
+    config::Config,
+    http::{HttpConfig, MCP_PATH, TlsListener},
+    server::HueServer,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -31,10 +30,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("{warning}");
     }
 
-    let bind = std::env::var(BIND_ENV).unwrap_or_else(|_| DEFAULT_BIND.to_owned());
-    let addr: SocketAddr = bind
-        .parse()
-        .with_context(|| format!("invalid {BIND_ENV} value: {bind:?}"))?;
+    let http = HttpConfig::from_env()?;
 
     let config = Config::from_env();
     tracing::info!(
@@ -51,20 +47,55 @@ async fn main() -> anyhow::Result<()> {
     let service: StreamableHttpService<HueServer, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(hue_server.clone()),
         Default::default(),
-        StreamableHttpServerConfig::default(),
+        StreamableHttpServerConfig::default().with_allowed_hosts(http.allowed_hosts()),
     );
-    let router = axum::Router::new().nest_service(MCP_PATH, service);
+    let router = http::protect(
+        axum::Router::new().nest_service(MCP_PATH, service),
+        http.token.clone(),
+    );
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("cannot listen on {addr}"))?;
-    tracing::info!("hue-mcp listening on http://{addr}{MCP_PATH}");
+    // Loaded before listening, so that a bad certificate stops the start.
+    let tls = http
+        .tls
+        .as_ref()
+        .map(http::server_config)
+        .transpose()
+        .context("cannot set up TLS")?;
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutting down");
-        })
+    let listener = tokio::net::TcpListener::bind(http.bind)
         .await
-        .context("HTTP server error")
+        .with_context(|| format!("cannot listen on {}", http.bind))?;
+    tracing::info!(
+        token_required = http.token.is_some(),
+        allowed_hosts = ?http.allowed_hosts(),
+        "hue-mcp listening on {}://{}{MCP_PATH}",
+        http.scheme(),
+        http.bind
+    );
+    if http.token.is_none() {
+        tracing::warn!(
+            "{} is not set: any program on this machine can use the server",
+            http::TOKEN_ENV
+        );
+    }
+
+    let served = match tls {
+        Some(tls) => {
+            let listener = TlsListener::new(listener, Arc::new(tls))?;
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown())
+                .await
+        }
+        None => {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown())
+                .await
+        }
+    };
+    served.context("HTTP server error")
+}
+
+async fn shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutting down");
 }
