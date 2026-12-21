@@ -7,13 +7,14 @@ use rustls::{
     crypto::ring,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
+use tokio::io::AsyncWriteExt;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, mpsc},
 };
-use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
 
-use super::TlsFiles;
+use super::{AllowedClients, TlsFiles};
 
 /// A client that has not finished its handshake by then is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,8 +42,43 @@ fn describe(err: &rustls::pki_types::pem::Error) -> String {
     }
 }
 
+/// The TLS settings used by the listener.
+#[derive(Clone)]
+pub struct Certificates {
+    /// For client connections.
+    pub main: Arc<ServerConfig>,
+    /// For the TLS-ALPN-01 validation connections of Let's Encrypt, with ACME.
+    pub challenge: Option<Arc<ServerConfig>>,
+}
+
+impl Certificates {
+    /// The certificate chain and key in `files`.
+    pub fn from_files(files: &TlsFiles) -> Result<Self, TlsError> {
+        Ok(Self {
+            main: Arc::new(server_config(files)?),
+            challenge: None,
+        })
+    }
+}
+
+/// Settings shared by every server configuration: ring, and HTTP/1.1 only, since
+/// axum is built for HTTP/1 and offering h2 would break clients that pick it.
+pub(super) fn with_defaults(
+    build: impl FnOnce(
+        rustls::ConfigBuilder<ServerConfig, rustls::server::WantsServerCert>,
+    ) -> Result<ServerConfig, rustls::Error>,
+) -> Result<ServerConfig, TlsError> {
+    let builder = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(TlsError::Unusable)?
+        .with_no_client_auth();
+    let mut config = build(builder).map_err(TlsError::Unusable)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 /// The TLS settings for the certificate chain and key in `files`.
-pub fn server_config(files: &TlsFiles) -> Result<ServerConfig, TlsError> {
+fn server_config(files: &TlsFiles) -> Result<ServerConfig, TlsError> {
     let certificate_error = |reason: String| TlsError::Certificate {
         path: files.cert.clone(),
         reason,
@@ -58,15 +94,7 @@ pub fn server_config(files: &TlsFiles) -> Result<ServerConfig, TlsError> {
         reason: describe(&err),
     })?;
 
-    let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(TlsError::Unusable)?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(TlsError::Unusable)?;
-    // axum is built for HTTP/1 only: offering h2 would break clients that pick it.
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
+    with_defaults(|builder| builder.with_single_cert(certs, key))
 }
 
 /// Accepts TCP connections and hands axum those that complete a TLS handshake.
@@ -77,9 +105,15 @@ pub struct TlsListener {
 }
 
 impl TlsListener {
-    pub fn new(tcp: TcpListener, config: Arc<ServerConfig>) -> io::Result<Self> {
+    /// Serves `certificates` on `tcp`. With `clients`, connections from other
+    /// addresses are dropped after their ClientHello, except ACME validations.
+    pub fn new(
+        tcp: TcpListener,
+        certificates: Certificates,
+        clients: Option<AllowedClients>,
+    ) -> io::Result<Self> {
         let local_addr = tcp.local_addr()?;
-        let acceptor = TlsAcceptor::from(config);
+        let clients = clients.map(Arc::new);
         let (sender, incoming) = mpsc::channel(MAX_PENDING_HANDSHAKES);
         let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
         tokio::spawn(async move {
@@ -108,17 +142,22 @@ impl TlsListener {
                         }
                     }
                 };
-                let (acceptor, sender) = (acceptor.clone(), sender.clone());
+                let (certificates, clients, sender) =
+                    (certificates.clone(), clients.clone(), sender.clone());
                 tokio::spawn(async move {
                     // The permit is held until axum takes the connection, so that
                     // it also bounds connections waiting to be handed over.
                     let _permit = permit;
-                    let handshake =
-                        tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+                    let handshake = tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        handshake(stream, peer, &certificates, clients.as_deref()),
+                    )
+                    .await;
                     match handshake {
-                        Ok(Ok(stream)) => {
+                        Ok(Ok(Some(stream))) => {
                             let _ = sender.send((stream, peer)).await;
                         }
+                        Ok(Ok(None)) => {}
                         Ok(Err(err)) => tracing::debug!(%peer, "TLS handshake failed: {err}"),
                         Err(_) => tracing::debug!(%peer, "TLS handshake timed out"),
                     }
@@ -130,6 +169,33 @@ impl TlsListener {
             local_addr,
         })
     }
+}
+
+/// Runs the handshake of `stream`; `None` when the connection is not for axum.
+async fn handshake(
+    stream: TcpStream,
+    peer: SocketAddr,
+    certificates: &Certificates,
+    clients: Option<&AllowedClients>,
+) -> io::Result<Option<TlsStream<TcpStream>>> {
+    let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await?;
+    if let Some(challenge) = &certificates.challenge
+        && rustls_acme::is_tls_alpn_challenge(&start.client_hello())
+    {
+        // Checked before the client filter: Let's Encrypt does not publish the
+        // addresses it validates from.
+        tracing::info!(%peer, "answering a Let's Encrypt validation");
+        let mut validation = start.into_stream(challenge.clone()).await?;
+        let _ = validation.shutdown().await;
+        return Ok(None);
+    }
+    if let Some(clients) = clients
+        && !clients.allows(peer.ip())
+    {
+        tracing::debug!(%peer, "dropped a connection from an address that is not allowed");
+        return Ok(None);
+    }
+    start.into_stream(certificates.main.clone()).await.map(Some)
 }
 
 impl axum::serve::Listener for TlsListener {
@@ -245,7 +311,8 @@ mod tests {
         let (files, _) = self_signed_files();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let listener = TlsListener::new(tcp, Arc::new(server_config(&files).unwrap())).unwrap();
+        let listener =
+            TlsListener::new(tcp, Certificates::from_files(&files).unwrap(), None).unwrap();
         tokio::task::yield_now().await; // lets the accept task start waiting
         drop(listener);
 
@@ -260,6 +327,67 @@ mod tests {
         })
         .await;
         assert!(rebound.is_ok(), "the port stayed bound");
+    }
+
+    fn allowed(entries: &[&str]) -> AllowedClients {
+        AllowedClients::parse(&entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// Starts a listener answering `ok` on the MCP path, and returns its port.
+    async fn serve(certificates: Certificates, clients: Option<AllowedClients>) -> u16 {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TlsListener::new(tcp, certificates, clients).unwrap();
+        let port = axum::serve::Listener::local_addr(&listener).unwrap().port();
+        let mcp = axum::Router::new().route(&format!("{MCP_PATH}/"), get(|| async { "ok" }));
+        tokio::spawn(async move { axum::serve(listener, mcp).await });
+        port
+    }
+
+    #[tokio::test]
+    async fn drops_clients_outside_the_allowed_ranges() {
+        let (files, cert_pem) = self_signed_files();
+        let certificates = Certificates::from_files(&files).unwrap();
+        let client = client(&cert_pem);
+
+        let port = serve(certificates.clone(), Some(allowed(&["10.0.0.0/8"]))).await;
+        let url = format!("https://localhost:{port}{MCP_PATH}/");
+        assert!(client.get(&url).send().await.is_err());
+
+        let port = serve(certificates, Some(allowed(&["10.0.0.0/8", "127.0.0.0/8"]))).await;
+        let url = format!("https://localhost:{port}{MCP_PATH}/");
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn validations_reach_the_challenge_certificate_despite_the_filter() {
+        let (main_files, _) = self_signed_files();
+        let (challenge_files, challenge_pem) = self_signed_files();
+        let mut challenge = server_config(&challenge_files).unwrap();
+        challenge.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let certificates = Certificates {
+            main: Arc::new(server_config(&main_files).unwrap()),
+            challenge: Some(Arc::new(challenge)),
+        };
+        let port = serve(certificates, Some(allowed(&["10.0.0.0/8"]))).await;
+
+        // Like Let's Encrypt: only the acme-tls/1 protocol is offered.
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(challenge_pem.as_bytes()).unwrap())
+            .unwrap();
+        let mut config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .expect("the validation must be served the challenge certificate");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"acme-tls/1"[..]));
     }
 
     /// A client trusting only `cert_pem`, over the same TLS stack as the server.
@@ -284,7 +412,8 @@ mod tests {
     async fn serves_https_behind_the_token() {
         let (files, cert_pem) = self_signed_files();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let listener = TlsListener::new(tcp, Arc::new(server_config(&files).unwrap())).unwrap();
+        let listener =
+            TlsListener::new(tcp, Certificates::from_files(&files).unwrap(), None).unwrap();
         let port = axum::serve::Listener::local_addr(&listener).unwrap().port();
         let mcp = axum::Router::new().route(&format!("{MCP_PATH}/"), get(|| async { "ok" }));
         let app = protect(mcp, Some(BearerToken::new(TOKEN)));

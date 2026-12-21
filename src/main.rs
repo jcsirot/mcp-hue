@@ -3,8 +3,6 @@ mod http;
 mod hue;
 mod server;
 
-use std::sync::Arc;
-
 use anyhow::Context;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -13,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     config::Config,
-    http::{HttpConfig, MCP_PATH, TlsListener},
+    http::{Certificates, HttpConfig, MCP_PATH, Tls, TlsListener},
     server::HueServer,
 };
 
@@ -54,19 +52,28 @@ async fn main() -> anyhow::Result<()> {
         http.token.clone(),
     );
 
-    // Loaded before listening, so that a bad certificate stops the start.
-    let tls = http
-        .tls
-        .as_ref()
-        .map(http::server_config)
-        .transpose()
-        .context("cannot set up TLS")?;
+    // Set up before listening, so that a bad certificate stops the start.
+    let certificates = match &http.tls {
+        None => None,
+        Some(Tls::Files(files)) => {
+            Some(Certificates::from_files(files).context("cannot set up TLS")?)
+        }
+        Some(Tls::Acme(acme)) => {
+            tracing::info!(
+                domains = %acme.domains.join(", "),
+                staging = acme.staging,
+                "getting the certificate from Let's Encrypt"
+            );
+            Some(http::acme_certificates(acme).context("cannot set up ACME")?)
+        }
+    };
 
     let listener = tokio::net::TcpListener::bind(http.bind)
         .await
         .with_context(|| format!("cannot listen on {}", http.bind))?;
     tracing::info!(
         token_required = http.token.is_some(),
+        clients_restricted = http.allowed_clients.is_some(),
         allowed_hosts = ?http.allowed_hosts(),
         "hue-mcp listening on {}://{}{MCP_PATH}",
         http.scheme(),
@@ -79,9 +86,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let served = match tls {
-        Some(tls) => {
-            let listener = TlsListener::new(listener, Arc::new(tls))?;
+    let served = match certificates {
+        Some(certificates) => {
+            let listener = TlsListener::new(listener, certificates, http.allowed_clients.clone())?;
             axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown())
                 .await
