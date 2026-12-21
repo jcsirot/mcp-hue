@@ -34,9 +34,9 @@ In the results of `set_light` and `set_group`, the top-level `on`, `brightness`,
 of the request. `state` is what the bridge reports afterwards: the state of the light,
 or for a group whether it is on, its average brightness and the state of each light
 (never a common colour, since lights can differ). The server waits for the transition,
-up to about two seconds, then reads until the state is stable. `state_settled` is
+then reads until the state is stable, within two seconds in all. `state_settled` is
 `false` when the requested on/off state and brightness could not be confirmed in that
-time (long transition, light not responding); `state` is then the last one read, or
+time (transition over 1.5 seconds, light not responding); `state` is then the last one read, or
 null if none could be read. Colours are not checked, since a light replaces one it
 cannot show by the nearest it can.
 

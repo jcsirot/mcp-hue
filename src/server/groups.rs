@@ -363,9 +363,11 @@ pub async fn apply(client: &HueClient, change: &GroupChange) -> Result<SetGroupR
     let read = read_back(
         settings.transition_ms,
         || async {
-            let (lights, grouped_lights) =
+            let (mut lights, mut grouped_lights) =
                 tokio::try_join!(client.lights(), client.grouped_lights())?;
-            // The rooms and zones themselves have not changed.
+            // Only this group: other lights may keep changing meanwhile.
+            lights.retain(|light| group.light_ids.contains(&light.id));
+            grouped_lights.retain(|grouped| &grouped.id == grouped_light);
             Ok(Snapshot {
                 groups: Vec::new(),
                 lights,

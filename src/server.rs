@@ -583,6 +583,7 @@ mod tests {
     use super::*;
     use crate::hue::{
         ClientOptions,
+        lights::{Dimming, LightUpdate, OnState},
         testing::{
             AfterUpdate, DESK_LAMP, EVENING_ZONE_LIGHTS, HALLWAY, HOME, HOME_LIGHTS, LIVING_ROOM,
             LIVING_ROOM_LIGHTS, VALID_KEY, closed_port_url, fake_bridge, fake_bridge_with,
@@ -1392,6 +1393,66 @@ mod tests {
         .unwrap();
         assert!(result.state_settled);
         assert!(!result.state.unwrap().on);
+    }
+
+    #[tokio::test]
+    async fn an_outdated_brightness_is_read_again_on_a_light_kept_off() {
+        let bridge = fake_bridge_with(AfterUpdate {
+            delay: Duration::from_millis(900),
+            ..AfterUpdate::default()
+        })
+        .await;
+        let server = server(&bridge.uri(), Some(VALID_KEY));
+        // Hallway is already off, at 50 %.
+        let result = set_light(
+            &server,
+            SetLightParams {
+                on: Some(false),
+                brightness: Some(60.0),
+                ..set("Hallway")
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.state_settled);
+        let state = result.state.unwrap();
+        assert_eq!((state.on, state.brightness), (false, Some(60.1)));
+    }
+
+    #[tokio::test]
+    async fn lights_outside_the_group_do_not_keep_it_from_settling() {
+        let bridge = fake_bridge().await;
+        let client = HueClient::new(
+            bridge.uri(),
+            Some(AppKey::new(VALID_KEY)),
+            None,
+            ClientOptions::default(),
+        )
+        .unwrap();
+        let other_light = tokio::spawn(async move {
+            for step in 0..=i32::MAX {
+                let update = LightUpdate {
+                    on: Some(OnState { on: true }),
+                    dimming: Some(Dimming {
+                        brightness: f64::from(step % 100),
+                    }),
+                    ..LightUpdate::default()
+                };
+                client.update_light(HALLWAY, &update).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let result = set_group(
+            &server(&bridge.uri(), Some(VALID_KEY)),
+            SetGroupParams {
+                on: Some(true),
+                ..group("Living room")
+            },
+        )
+        .await
+        .unwrap();
+        other_light.abort();
+        assert!(result.state_settled);
     }
 
     #[tokio::test]
