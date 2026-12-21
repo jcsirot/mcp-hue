@@ -52,7 +52,8 @@ pub struct GroupState {
     pub kind: GroupKind,
     /// Whether at least one light of the group is on.
     pub on: bool,
-    /// Average brightness in percent of the lights that are on. Null if none can dim.
+    /// Average brightness in percent of the dimmable lights that are on. Null when
+    /// none of them is on, or if no light of the group can dim.
     pub brightness: Option<f64>,
     /// Names of the lights of the group, sorted.
     pub lights: Vec<String>,
@@ -132,6 +133,12 @@ impl Snapshot {
             .grouped_light
             .as_ref()
             .and_then(|id| self.grouped_lights.iter().find(|g| &g.id == id));
+        let members = self.members(group);
+        // With no dimmable light on, the bridge reports 0, which would read as
+        // "on at the dimmest level".
+        let dimmable_on = members
+            .iter()
+            .any(|light| light.on.on && light.dimming.is_some());
         GroupState {
             id: group.id.clone(),
             name: group.name.clone(),
@@ -139,9 +146,9 @@ impl Snapshot {
             on: grouped.and_then(|g| g.on).is_some_and(|on| on.on),
             brightness: grouped
                 .and_then(|g| g.dimming)
+                .filter(|_| dimmable_on)
                 .map(|dimming| (dimming.brightness * 10.0).round() / 10.0),
-            lights: self
-                .members(group)
+            lights: members
                 .iter()
                 .map(|light| light.metadata.name.clone())
                 .collect(),
@@ -328,11 +335,11 @@ pub async fn apply(client: &HueClient, change: &GroupChange) -> Result<SetGroupR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppKey;
     use crate::hue::{
         ClientOptions,
         testing::{EVENING_ZONE, HOME, LIVING_ROOM, VALID_KEY, fake_bridge},
     };
+    use crate::{config::AppKey, hue::lights::Dimming};
 
     fn params(group: &str) -> SetGroupParams {
         SetGroupParams {
@@ -376,6 +383,24 @@ mod tests {
         let mut snapshot = snapshot_of_fake_bridge().await;
         snapshot.groups[1].name = "All".to_owned();
         assert_eq!(snapshot.resolve("all").unwrap().kind, GroupKind::Room);
+    }
+
+    #[tokio::test]
+    async fn brightness_is_null_while_no_dimmable_light_is_on() {
+        let mut snapshot = snapshot_of_fake_bridge().await;
+        // Only the plug stays on; the bridge then reports 0 for the groups.
+        for light in &mut snapshot.lights {
+            light.on.on = light.dimming.is_none();
+        }
+        for grouped in &mut snapshot.grouped_lights {
+            grouped.dimming = Some(Dimming { brightness: 0.0 });
+        }
+        let home = snapshot.state(&snapshot.groups[0]);
+        assert!(home.on);
+        assert_eq!(home.brightness, None);
+
+        snapshot.lights[0].on.on = true; // the desk lamp, dimmable
+        assert_eq!(snapshot.state(&snapshot.groups[0]).brightness, Some(0.0));
     }
 
     #[test]
