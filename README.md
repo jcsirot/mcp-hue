@@ -16,9 +16,10 @@ over the Streamable HTTP transport:
 | `list_groups` | Lists `All lights` (every light), then the rooms and zones, with whether their lights are on, their average brightness and the lights they contain. |
 | `set_group` | Changes every light of a room, a zone or the whole home (`all`) at once, with the same settings as `set_light`. |
 
-The MCP server can serve HTTPS and require a bearer token (see
-[Exposing the server](#exposing-the-server)). Scenes and access from the Internet
-(OAuth) are still to be done.
+The MCP server can serve HTTPS, with its own certificate or one it gets from
+Let's Encrypt, and require a bearer token, so that it can be used from the local
+network or from claude.ai (see [Exposing the server](#exposing-the-server)).
+Scenes are not supported yet.
 
 ### Light control
 
@@ -53,7 +54,12 @@ is loaded if present; real environment variables take precedence.
 | `HUE_MCP_TLS_CERT` | — | PEM file with the server certificate chain. Set with `HUE_MCP_TLS_KEY` to serve HTTPS. |
 | `HUE_MCP_TLS_KEY` | — | PEM file with the server private key. |
 | `HUE_MCP_TOKEN` | — | Bearer token clients must send: at least 32 printable ASCII characters, no spaces. Secret: do not commit it. |
-| `HUE_MCP_ALLOWED_HOSTS` | — | Host names clients use to reach the server, comma-separated (e.g. `hue.lan,192.168.1.20`). `localhost`, `127.0.0.1` and `::1` are always accepted. |
+| `HUE_MCP_ALLOWED_HOSTS` | — | Host names clients use to reach the server, comma-separated (e.g. `hue.lan,192.168.1.20`). `localhost`, `127.0.0.1` and `::1` are always accepted, and so are the `HUE_MCP_ACME_DOMAIN` names. |
+| `HUE_MCP_ACME_DOMAIN` | — | Domain names to get a Let's Encrypt certificate for, comma-separated. Replaces `HUE_MCP_TLS_CERT` / `HUE_MCP_TLS_KEY`. |
+| `HUE_MCP_ACME_CACHE` | — | Directory keeping the ACME account and the certificate across restarts. Required with `HUE_MCP_ACME_DOMAIN`; created with mode `700`, and refused if other users can read it. |
+| `HUE_MCP_ACME_CONTACT` | — | E-mail address given to Let's Encrypt. |
+| `HUE_MCP_ACME_STAGING` | `false` | `true` to use the Let's Encrypt staging environment while trying things out (its certificates are not trusted). |
+| `HUE_MCP_ALLOWED_CLIENTS` | — | Addresses or CIDR ranges allowed to connect over HTTPS, comma-separated (e.g. `192.168.1.0/24`). Everyone when unset. |
 | `RUST_LOG` | `info` | Log level. |
 
 Without `HUE_APP_KEY`, the server still starts; `bridge_status` then reports that
@@ -107,6 +113,44 @@ are required: the server refuses to start otherwise.
 Requests without the right token get a `401`. Requests whose `Host` header is not
 in the allowed list are rejected, which protects against DNS rebinding. The token
 is never written to the logs.
+
+### Using it from claude.ai
+
+claude.ai (web, desktop and mobile apps) calls MCP servers from Anthropic's
+servers, so the server must be reachable from the Internet over HTTPS, with a
+certificate from a public authority. The server can get one from Let's Encrypt
+by itself.
+
+1. Point a domain name at your public IPv4 address with a DNS `A` record (e.g.
+   `hue.example.org`). Leave out any `AAAA` record unless IPv6 reaches the server.
+2. Forward the public TCP port 443 of the router to the server's port (e.g.
+   `8443`). Let's Encrypt checks the domain on port 443 (TLS-ALPN-01 challenge),
+   and the server answers that check itself.
+3. Set the variables (no certificate files):
+
+   ```bash
+   HUE_MCP_BIND=0.0.0.0:8443
+   HUE_MCP_ACME_DOMAIN=hue.example.org
+   HUE_MCP_ACME_CONTACT=you@example.org
+   HUE_MCP_ACME_CACHE=/var/lib/hue-mcp/acme
+   HUE_MCP_TOKEN=<the token>
+   ```
+
+   Try it first with `HUE_MCP_ACME_STAGING=true`, then remove it once the logs show
+   `DeployedNewCert`: Let's Encrypt limits how many real certificates a domain can
+   get per week. Switching back to production gets a new certificate; delete the
+   cache to start from scratch. The certificate is renewed while the server runs.
+   Until a certificate is obtained, HTTPS connections fail. A failed attempt is
+   retried after a delay that doubles each time (up to about 18 hours), so restart
+   the server after fixing the DNS record or the port forward.
+4. In claude.ai, add a custom connector with the URL `https://hue.example.org/mcp`
+   and a request header `Authorization` set to `Bearer <the token>`.
+
+To narrow who can even try a token, set `HUE_MCP_ALLOWED_CLIENTS` to the ranges
+that need the server: the [outbound IP addresses of Anthropic](https://platform.claude.com/docs/en/api/ip-addresses#outbound-ip-addresses)
+and your local network, for example. Other connections are dropped right after
+the TLS greeting. Let's Encrypt validations are still answered, as Let's Encrypt
+does not publish the addresses it checks from.
 
 ### Bridge discovery
 
