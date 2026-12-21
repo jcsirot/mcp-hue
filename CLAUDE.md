@@ -95,12 +95,12 @@ Releases go through Release Please (`.github/workflows/release-please.yml`,
 `release-please-config.json`, `.release-please-manifest.json`): it maintains a
 release pull request from the Conventional Commits on `main` (which is why pull
 request titles must follow them), and merging it tags `v<version>` and creates the
-GitHub release. It then calls `.github/workflows/release.yml`, which builds static
-`aarch64` and `x86_64` musl binaries with `cargo zigbuild`, lints
+GitHub release as a draft. It then calls `.github/workflows/release.yml`, which
+builds static `aarch64` and `x86_64` musl binaries with `cargo zigbuild`, lints
 `deploy/install.sh` with shellcheck, installs and runs the service under systemd on
-the runner, and attaches the files to the release. `release.yml` also runs on pull
-requests touching the build or `deploy/`. Do not bump the version or edit
-`CHANGELOG.md` by hand. Keep `deploy/install.sh` POSIX sh.
+the runner, attaches the files to the release and only then publishes the draft.
+`release.yml` also runs on pull requests touching the build or `deploy/`. Do not
+bump the version or edit `CHANGELOG.md` by hand. Keep `deploy/install.sh` POSIX sh.
 
 ## Conventions
 

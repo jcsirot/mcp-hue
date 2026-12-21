@@ -279,9 +279,11 @@ Releases are made by [Release Please](https://github.com/googleapis/release-plea
 from the Conventional Commits titles of the pull requests merged on `main`: it keeps
 a `chore(release): release <version>` pull request open, which bumps the version in
 `Cargo.toml` and updates `CHANGELOG.md`. Before 1.0, `feat` bumps the minor version
-and `fix` the patch version. Merging that pull request tags `v<version>`, creates the
-GitHub release, then the `Release` workflow builds the binaries, tests the install
-script under systemd and attaches the files to the release. Running `Release` by
+and `fix` the patch version. Merging that pull request tags `v<version>` and creates
+the GitHub release as a draft, then the `Release` workflow builds the binaries,
+tests the install script under systemd, attaches the files to the release and
+publishes it. If a build or test fails, the release stays a draft and the previous
+one remains the latest. Running `Release` by
 hand with a tag rebuilds the files of that release. Pull requests changing the build
 or `deploy/` run the same build and test without publishing.
 
