@@ -34,7 +34,8 @@ group supports it; lights that cannot follow part of it (a plug given a colour)
 apply what they can and are listed in `lights_partly_changed`. Colour temperatures
 are clamped to the widest range of the group, then each light to its own. Rooms
 and zones are found by id or by name, ignoring case and accents; `all` (or
-`All lights`) names every light, unless a room or zone is called that.
+`All lights`) names every light, unless a room or zone is called that. A name
+shared by several rooms or zones is refused, with their ids, rather than guessed.
 
 ## Configuration
 

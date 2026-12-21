@@ -155,24 +155,40 @@ impl Snapshot {
         }
     }
 
-    /// Finds a group by id or name; `all` also names the group of every light,
-    /// unless a room or zone is called that.
+    /// Finds a group by id, or else by name. `all` and `All lights` name the
+    /// group of every light only when no room or zone is called that, and an
+    /// ambiguous room or zone name stays an error: it must never widen to the
+    /// whole home.
     fn resolve(&self, wanted: &str) -> Result<&Group, ToolError> {
-        let found = lookup::resolve(
+        if let Some(group) = self.groups.iter().find(|group| group.id == wanted) {
+            return Ok(group);
+        }
+        let areas: Vec<&Group> = self
+            .groups
+            .iter()
+            .filter(|group| group.kind != GroupKind::Home)
+            .collect();
+        let wanted_key = name_key(wanted);
+        let names_an_area = areas.iter().any(|area| name_key(&area.name) == wanted_key);
+        if names_an_area {
+            return lookup::resolve(&areas, wanted, |area| &area.id, |area| &area.name, &GROUP)
+                .copied();
+        }
+        if wanted_key == HOME_ALIAS || wanted_key == name_key(HOME_NAME) {
+            return self
+                .groups
+                .iter()
+                .find(|group| group.kind == GroupKind::Home)
+                .ok_or_else(|| ToolError::Invalid("The bridge has no home group.".to_owned()));
+        }
+        // Nothing matches: this lists every name, `All lights` included.
+        lookup::resolve(
             &self.groups,
             wanted,
             |group| &group.id,
             |group| &group.name,
             &GROUP,
-        );
-        match found {
-            Err(_) if name_key(wanted) == HOME_ALIAS => self
-                .groups
-                .iter()
-                .find(|group| group.kind == GroupKind::Home)
-                .ok_or_else(|| ToolError::Invalid("The bridge has no home group.".to_owned())),
-            found => found,
-        }
+        )
     }
 }
 
@@ -383,6 +399,30 @@ mod tests {
         let mut snapshot = snapshot_of_fake_bridge().await;
         snapshot.groups[1].name = "All".to_owned();
         assert_eq!(snapshot.resolve("all").unwrap().kind, GroupKind::Room);
+    }
+
+    #[tokio::test]
+    async fn a_room_called_all_lights_wins_over_the_home() {
+        let mut snapshot = snapshot_of_fake_bridge().await;
+        snapshot.groups[1].name = "All lights".to_owned();
+        assert_eq!(snapshot.resolve("all lights").unwrap().id, LIVING_ROOM);
+        // The home stays reachable by id.
+        assert_eq!(snapshot.resolve(HOME).unwrap().kind, GroupKind::Home);
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_all_never_falls_back_to_the_home() {
+        let mut snapshot = snapshot_of_fake_bridge().await;
+        snapshot.groups[1].name = "All".to_owned();
+        snapshot.groups[2].name = "all".to_owned();
+        let err = match snapshot.resolve("ALL") {
+            Err(ToolError::Invalid(message)) => message,
+            other => panic!("expected an ambiguity error, got {other:?}"),
+        };
+        assert!(
+            err.contains(LIVING_ROOM) && err.contains(EVENING_ZONE) && !err.contains(HOME),
+            "{err}"
+        );
     }
 
     #[tokio::test]
