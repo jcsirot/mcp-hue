@@ -1,12 +1,24 @@
 name: Release
 
-# A tag v<version> builds static Linux binaries and publishes them, with the
-# systemd unit and the environment template, as a GitHub release. Pull requests
-# touching the build or the deployment files run the same build, plus an install
-# test under systemd, without publishing anything.
+# Builds static Linux binaries and attaches them, with the systemd unit, the
+# environment template and the install script, to the GitHub release of a tag.
+# Release Please calls it once it has created the release; run it by hand to
+# rebuild the files of an existing release. Pull requests touching the build or
+# the deployment files run the same build, plus an install test under systemd,
+# without publishing anything.
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag of the GitHub release to attach the files to
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the GitHub release to attach the files to (e.g. v0.1.0)
+        type: string
+        required: true
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -19,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -36,13 +48,17 @@ jobs:
           - x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Check that the tag matches the crate version
-        if: startsWith(github.ref, 'refs/tags/')
+        if: inputs.tag
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the crate version $version"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match the crate version $version"
             exit 1
           fi
 
@@ -90,6 +106,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -115,6 +133,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Lint the install script
         run: shellcheck deploy/install.sh
@@ -166,8 +186,8 @@ jobs:
         run: journalctl -u hue-mcp --no-pager
 
   publish:
-    name: publish the release
-    if: startsWith(github.ref, 'refs/tags/')
+    name: attach the files to the release
+    if: inputs.tag
     needs: [assemble, install-test]
     runs-on: ubuntu-latest
     permissions:
@@ -178,7 +198,8 @@ jobs:
           name: release
           path: dist
 
-      - name: Create the GitHub release
+      - name: Upload to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
