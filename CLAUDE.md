@@ -72,6 +72,11 @@ enough to use it from claude.ai. Scenes and OAuth are not implemented.
   (colour, white ambiance, plug), a room, a zone and the home, plus helpers such as
   `received_updates`.
 
+- `deploy/`: `hue-mcp.service` (hardened systemd unit, `DynamicUser`, state in
+  `/var/lib/hue-mcp`), `hue-mcp.env.example` (template of `/etc/hue-mcp/hue-mcp.env`)
+  and `install.sh` (POSIX sh, installs or updates from a release or `--from DIR`,
+  checking `SHA256SUMS`).
+
 ## Commands
 
 ```bash
@@ -85,6 +90,12 @@ cargo test
 CI (`.github/workflows/ci.yml`, `ubuntu-latest` only) runs `fmt --check`, `clippy` with
 warnings denied and `test` on every pull request and push to `main`. Run all three
 before committing. Keep CI on Ubuntu runners only: do not add Windows or macOS jobs.
+
+`.github/workflows/release.yml` builds static `aarch64` and `x86_64` musl binaries
+with `cargo zigbuild`, lints `deploy/install.sh` with shellcheck, installs and runs
+the service under systemd on the runner, and, for a `v<version>` tag matching
+`Cargo.toml`, publishes the GitHub release. It also runs on pull requests touching
+the build or `deploy/`. Keep `deploy/install.sh` POSIX sh.
 
 ## Conventions
 

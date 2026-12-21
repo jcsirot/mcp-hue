@@ -196,6 +196,89 @@ cargo run
 ```
 
 The server listens on `http://127.0.0.1:8080/mcp` (or `https://` when TLS is set).
+`hue-mcp --version` prints its version. It stops cleanly on Ctrl-C or `SIGTERM`,
+closing the open MCP sessions.
+
+## Deploying on a Freebox Delta
+
+The Freebox Delta (and Ultra) can run virtual machines on the local network, which
+suits a server that must reach the Hue bridge. Releases provide static Linux
+binaries for `arm64` (the Freebox) and `x86_64`, with a systemd unit and an install
+script. Menu names below may differ slightly between Freebox OS versions.
+
+### 1. Create the virtual machine
+
+1. In Freebox OS, open **VMs** and create a virtual machine from a **Debian**
+   image (arm64). 1 CPU, 512 MB of memory and a few GB of disk are enough.
+2. Give it your SSH public key and a user name in the creation form (cloud-init),
+   then start it.
+3. In **Settings › DHCP**, add a static lease for the VM, and one for the Hue
+   bridge if it has none yet. Then connect: `ssh <user>@<VM address>`.
+
+### 2. Install the service
+
+In the VM:
+
+```bash
+sudo apt install -y curl
+curl -fsSLO https://github.com/jcsirot/mcp-hue/releases/latest/download/install.sh
+sudo sh install.sh
+```
+
+The script downloads the release, checks its SHA-256 sums, installs
+`/usr/local/bin/hue-mcp` and the `hue-mcp` systemd unit, and writes
+`/etc/hue-mcp/hue-mcp.env` (mode `600`, as it holds secrets). Run it again to
+update; `sudo sh install.sh 0.2.0` installs a given version.
+
+The service runs as a throwaway user (systemd `DynamicUser`) that can only write
+to `/var/lib/hue-mcp`, where the Let's Encrypt cache lives.
+
+### 3. Configure it
+
+Edit `/etc/hue-mcp/hue-mcp.env` (`sudo nano /etc/hue-mcp/hue-mcp.env`):
+
+- `HUE_BRIDGE_HOST`: the bridge address reserved above, and `HUE_APP_KEY` (see
+  [Creating an application key](#creating-an-application-key)). Setting the
+  address avoids relying on mDNS from inside the VM.
+- `HUE_MCP_TOKEN`: the output of `openssl rand -base64 32`.
+- `HUE_MCP_ACME_DOMAIN` and `HUE_MCP_ACME_CONTACT`: the domain name and your e-mail.
+  Keep `HUE_MCP_ACME_STAGING=true` for now.
+
+### 4. Open it to the Internet
+
+1. At your DNS provider, add an `A` record for the domain pointing to the public
+   IPv4 address of the Freebox (Freebox OS › **Internet status**). With a shared
+   IPv4 address, check there that port 443 is within the port range you were given.
+2. In Freebox OS › **Settings › Port management**, forward TCP port 443 to the
+   VM's port 8443. If the Freebox OS remote access already uses port 443, move it
+   to another port first.
+3. Start the service and watch its log:
+
+   ```bash
+   sudo systemctl enable --now hue-mcp
+   journalctl -u hue-mcp -f
+   ```
+
+   `DeployedNewCert` means Let's Encrypt (staging) validated the domain. Then set
+   `HUE_MCP_ACME_STAGING=false` and `sudo systemctl restart hue-mcp` for a trusted
+   certificate.
+
+### 5. Connect Claude
+
+- claude.ai (web, desktop, mobile): add a custom connector with the URL
+  `https://<domain>/mcp` and the header `Authorization: Bearer <token>` (see
+  [Using it from claude.ai](#using-it-from-claudeai)).
+- Claude Code: `claude mcp add --transport http hue https://<domain>/mcp --header "Authorization: Bearer <token>"`.
+
+Optionally, restrict connections with `HUE_MCP_ALLOWED_CLIENTS` to Anthropic's
+outbound addresses and your local network.
+
+### Releasing
+
+Bump `version` in `Cargo.toml`, merge, then push a tag `v<version>` on `main`. The
+`Release` workflow builds the binaries, tests the install script under systemd and
+publishes the GitHub release. Pull requests changing the build or `deploy/` run the
+same build and test without publishing.
 
 ## Development
 
