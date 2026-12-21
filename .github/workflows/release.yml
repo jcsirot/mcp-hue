@@ -1,12 +1,26 @@
 name: Release
 
-# A tag v<version> builds static Linux binaries and publishes them, with the
-# systemd unit and the environment template, as a GitHub release. Pull requests
-# touching the build or the deployment files run the same build, plus an install
-# test under systemd, without publishing anything.
+# Builds static Linux binaries and attaches them, with the systemd unit, the
+# environment template and the install script, to the GitHub release of a tag.
+# Release Please calls it once it has created the release as a draft (with its
+# tag); the draft is published only once the tested files are attached, so the
+# latest release always has them. Run it by hand to finish a release left as a
+# draft by a failed run; published releases are never changed (fixes ship as a
+# new version). Pull requests touching the build or the deployment files run the
+# same build, plus an install test under systemd, without publishing anything.
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag of the GitHub release to attach the files to
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the GitHub release to attach the files to (e.g. v0.1.0)
+        type: string
+        required: true
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -19,7 +33,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -36,13 +50,25 @@ jobs:
           - x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The full tag ref (a branch could share the name); empty on pull
+          # requests, which then build the exact commit that triggered them.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
 
-      - name: Check that the tag matches the crate version
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Check the tag and its release
+        if: inputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the crate version $version"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match the crate version $version"
+            exit 1
+          fi
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [ "$draft" != true ]; then
+            echo "::error::release $TAG is already published: ship changes as a new version"
             exit 1
           fi
 
@@ -90,6 +116,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The full tag ref (a branch could share the name); empty on pull
+          # requests, which then build the exact commit that triggered them.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -115,6 +145,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The full tag ref (a branch could share the name); empty on pull
+          # requests, which then build the exact commit that triggered them.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
 
       - name: Lint the install script
         run: shellcheck deploy/install.sh
@@ -166,19 +200,47 @@ jobs:
         run: journalctl -u hue-mcp --no-pager
 
   publish:
-    name: publish the release
-    if: startsWith(github.ref, 'refs/tags/')
+    name: attach the files to the release
+    if: inputs.tag
     needs: [assemble, install-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # One release at a time, so that choosing the latest one cannot race.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: release
           path: dist
 
-      - name: Create the GitHub release
+      # Replacing the files of a published release would briefly leave it with
+      # missing files or files not matching SHA256SUMS: only drafts are changed.
+      - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          TAG: ${{ inputs.tag }}
+        run: |
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [ "$draft" != true ]; then
+            echo "::error::release $TAG is already published: ship changes as a new version"
+            exit 1
+          fi
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+
+      # A draft finished after a newer release was published must not become
+      # the latest one, or install.sh would install the older version.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            sort -V | tail -n 1)
+          newest=$(printf '%s\n%s\n' "$latest" "$TAG" | sed '/^$/d' | sort -V | tail -n 1)
+          if [ "$newest" = "$TAG" ]; then make_latest=true; else make_latest=false; fi
+          echo "latest published: ${latest:-none}; $TAG becomes latest: $make_latest"
+          gh release edit "$TAG" --draft=false --latest="$make_latest" --repo "$GITHUB_REPOSITORY"
