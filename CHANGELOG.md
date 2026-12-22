@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/jcsirot/mcp-hue/compare/v0.1.0...v0.1.1) (2026-12-22)
+
+
+### Bug fixes
+
+* **release:** check for a draft release only when publishing ([#14](https://github.com/jcsirot/mcp-hue/issues/14)) ([d3eead0](https://github.com/jcsirot/mcp-hue/commit/d3eead06d20dd0e394c94c0aa91957e09c617507))
+* **tools:** report the actual state after a change ([#16](https://github.com/jcsirot/mcp-hue/issues/16)) ([138857d](https://github.com/jcsirot/mcp-hue/commit/138857d8568f4f29ef61b55ee0422ef49ecec1b8))
+
 ## 0.1.0 (2026-12-21)
 
 
