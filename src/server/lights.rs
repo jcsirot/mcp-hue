@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     ToolError,
     lookup::{self, Kind},
+    readback::{follows, read_back},
 };
 use crate::hue::{
     HueClient,
@@ -248,14 +249,24 @@ pub struct SetLightResult {
     pub id: String,
     /// Name of the light that was changed.
     pub name: String,
-    /// Whether the light was turned on (`true`) or off (`false`); null if left as it was.
+    /// Requested: whether the light was turned on (`true`) or off (`false`). Null if
+    /// not part of the request; see `state` for what the light shows.
     pub on: Option<bool>,
-    /// Brightness sent to the light, in percent.
+    /// Requested: brightness sent to the light, in percent. Null if not part of the request.
     pub brightness: Option<f64>,
-    /// Colour temperature sent to the light, in kelvin, after clamping to its range.
+    /// Requested: colour temperature sent to the light, in kelvin, after clamping to
+    /// its range. Null if not part of the request.
     pub color_temperature_kelvin: Option<u32>,
-    /// Colour sent to the light, as CIE xy coordinates.
+    /// Requested: colour sent to the light, as CIE xy coordinates. Null if not part of
+    /// the request.
     pub color_xy: Option<ColorXy>,
+    /// Actual state of the light, read from the bridge after the change. Null if it
+    /// could not be read; the change was accepted all the same.
+    pub state: Option<LightState>,
+    /// Whether `state` is stable, with the on/off state and brightness requested.
+    /// When false, `state` may be outdated or halfway through a transition, or the
+    /// light may not respond: call `list_lights` later for the final state.
+    pub state_settled: bool,
 }
 
 pub async fn apply(client: &HueClient, change: &LightChange) -> Result<SetLightResult, ToolError> {
@@ -301,6 +312,16 @@ pub async fn apply(client: &HueClient, change: &LightChange) -> Result<SetLightR
         .update_light(&light.id, &settings.update(mirek))
         .await?;
 
+    let read = read_back(
+        settings.transition_ms,
+        || async {
+            let lights = client.lights().await?;
+            Ok(lights.into_iter().find(|read| read.id == light.id))
+        },
+        |read| read.as_ref().is_some_and(|read| follows(read, settings)),
+    )
+    .await;
+
     Ok(SetLightResult {
         id: light.id.clone(),
         name: name.clone(),
@@ -308,6 +329,8 @@ pub async fn apply(client: &HueClient, change: &LightChange) -> Result<SetLightR
         brightness: settings.brightness,
         color_temperature_kelvin: mirek.map(mirek_to_kelvin),
         color_xy: settings.color.map(Into::into),
+        state: read.state.flatten().as_ref().map(Into::into),
+        state_settled: read.settled,
     })
 }
 

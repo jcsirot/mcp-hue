@@ -1,5 +1,11 @@
 //! A fake Hue bridge for tests, answering like the real one over plain HTTP.
 
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
     matchers::{header, method, path, path_regex},
@@ -69,26 +75,142 @@ const HOME_BODY: &str = r#"{"errors":[],"data":[
    "services":[{"rid":"b3000000-0000-4000-8000-000000000003","rtype":"grouped_light"}]}
 ]}"#;
 
-const GROUPED_LIGHTS_BODY: &str = r#"{"errors":[],"data":[
-  {"id":"b1000000-0000-4000-8000-000000000001","type":"grouped_light","on":{"on":true},"dimming":{"brightness":79.84}},
-  {"id":"b2000000-0000-4000-8000-000000000002","type":"grouped_light","on":{"on":true},"dimming":{"brightness":79.84}},
-  {"id":"b3000000-0000-4000-8000-000000000003","type":"grouped_light","on":{"on":true},"dimming":{"brightness":79.84}}
-]}"#;
+/// The grouped lights, with the lights each controls.
+const GROUPED_LIGHTS: [(&str, &[&str]); 3] = [
+    (LIVING_ROOM_LIGHTS, &[DESK_LAMP, PLUG]),
+    (EVENING_ZONE_LIGHTS, &[DESK_LAMP, HALLWAY]),
+    (HOME_LIGHTS, &[DESK_LAMP, HALLWAY, PLUG]),
+];
+
+/// How the fake bridge behaves after an update.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AfterUpdate {
+    /// How long lights keep reporting their previous state.
+    pub delay: Duration,
+    /// Whether reading the lights then fails.
+    pub reads_fail: bool,
+}
+
+/// The lights of the fake bridge, changed by the updates it receives.
+struct FakeLights {
+    lights: Vec<Value>,
+    /// Updates not visible yet: when they will be, the lights and the change.
+    pending: Vec<(Instant, Vec<String>, Value)>,
+    after_update: AfterUpdate,
+    updated: bool,
+}
+
+impl FakeLights {
+    fn new(after_update: AfterUpdate) -> Self {
+        let mut body: Value = serde_json::from_str(LIGHTS_BODY).unwrap();
+        Self {
+            lights: serde_json::from_value(body["data"].take()).unwrap(),
+            pending: Vec::new(),
+            after_update,
+            updated: false,
+        }
+    }
+
+    fn update(&mut self, id: &str, change: Value) {
+        let ids = GROUPED_LIGHTS
+            .iter()
+            .find(|(grouped, _)| *grouped == id)
+            .map_or_else(
+                || vec![id.to_owned()],
+                |(_, lights)| lights.iter().map(|&light| light.to_owned()).collect(),
+            );
+        self.updated = true;
+        self.pending
+            .push((Instant::now() + self.after_update.delay, ids, change));
+    }
+
+    /// The lights as reported now.
+    fn current(&mut self) -> &[Value] {
+        let now = Instant::now();
+        for (_, ids, change) in self.pending.extract_if(.., |(due, ..)| *due <= now) {
+            for light in &mut self.lights {
+                if ids.iter().any(|id| light["id"] == **id) {
+                    apply(light, &change);
+                }
+            }
+        }
+        &self.lights
+    }
+
+    fn grouped(&mut self) -> Vec<Value> {
+        let lights = self.current();
+        GROUPED_LIGHTS
+            .iter()
+            .map(|(id, members)| {
+                let on: Vec<&Value> = lights
+                    .iter()
+                    .filter(|light| members.iter().any(|id| light["id"] == **id))
+                    .filter(|light| light["on"]["on"] == true)
+                    .collect();
+                let levels: Vec<f64> = on
+                    .iter()
+                    .filter_map(|light| light["dimming"]["brightness"].as_f64())
+                    .collect();
+                let average = levels.iter().sum::<f64>() / levels.len().max(1) as f64;
+                json!({
+                    "id": id,
+                    "type": "grouped_light",
+                    "on": {"on": !on.is_empty()},
+                    "dimming": {"brightness": average}
+                })
+            })
+            .collect()
+    }
+}
+
+/// Applies the parts of `change` that `light` supports, like the real bridge.
+fn apply(light: &mut Value, change: &Value) {
+    if let Some(on) = change["on"]["on"].as_bool() {
+        light["on"]["on"] = on.into();
+    }
+    if let (Some(brightness), true) = (
+        change["dimming"]["brightness"].as_f64(),
+        light["dimming"].is_object(),
+    ) {
+        // Stored in 253 steps: 60 % reads back as 60.08 %.
+        let stored = (brightness / 100.0 * 253.0).round() / 253.0 * 100.0;
+        light["dimming"]["brightness"] = ((stored * 100.0).round() / 100.0).into();
+    }
+    if let (Some(mirek), Some(schema)) = (
+        change["color_temperature"]["mirek"].as_u64(),
+        light["color_temperature"]["mirek_schema"].as_object(),
+    ) {
+        let bound = |name: &str| schema[name].as_u64().unwrap();
+        let mirek = mirek.clamp(bound("mirek_minimum"), bound("mirek_maximum"));
+        light["color_temperature"]["mirek"] = mirek.into();
+        light["color_temperature"]["mirek_valid"] = true.into();
+    }
+    if change["color"].is_object() && light["color"].is_object() {
+        light["color"]["xy"] = change["color"]["xy"].clone();
+        light["color_temperature"]["mirek"] = Value::Null;
+        light["color_temperature"]["mirek_valid"] = false.into();
+    }
+}
 
 pub async fn fake_bridge() -> MockServer {
+    fake_bridge_with(AfterUpdate::default()).await
+}
+
+pub async fn fake_bridge_with(after_update: AfterUpdate) -> MockServer {
     let server = MockServer::start().await;
-    mount_bridge(&server).await;
+    mount_bridge(&server, after_update).await;
     server
 }
 
 /// A fake bridge outside wiremock's pool: dropping it really stops it.
 pub async fn stoppable_fake_bridge() -> MockServer {
     let server = MockServer::builder().start().await;
-    mount_bridge(&server).await;
+    mount_bridge(&server, AfterUpdate::default()).await;
     server
 }
 
-async fn mount_bridge(server: &MockServer) {
+async fn mount_bridge(server: &MockServer, after_update: AfterUpdate) {
+    let lights = Arc::new(Mutex::new(FakeLights::new(after_update)));
     Mock::given(method("GET"))
         .and(path("/api/0/config"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(CONFIG_BODY, "application/json"))
@@ -104,12 +226,10 @@ async fn mount_bridge(server: &MockServer) {
         .mount(server)
         .await;
     for (rtype, body) in [
-        ("light", LIGHTS_BODY),
         ("device", DEVICES_BODY),
         ("room", ROOMS_BODY),
         ("zone", ZONES_BODY),
         ("bridge_home", HOME_BODY),
-        ("grouped_light", GROUPED_LIGHTS_BODY),
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/clip/v2/resource/{rtype}")))
@@ -118,15 +238,36 @@ async fn mount_bridge(server: &MockServer) {
             .mount(server)
             .await;
     }
+    for rtype in ["light", "grouped_light"] {
+        let lights = lights.clone();
+        Mock::given(method("GET"))
+            .and(path(format!("/clip/v2/resource/{rtype}")))
+            .and(header("hue-application-key", VALID_KEY))
+            .respond_with(move |_: &Request| {
+                let mut lights = lights.lock().unwrap();
+                if lights.updated && lights.after_update.reads_fail {
+                    return ResponseTemplate::new(500);
+                }
+                let data = match rtype {
+                    "light" => lights.current().to_vec(),
+                    _ => lights.grouped(),
+                };
+                ResponseTemplate::new(200).set_body_json(json!({"errors": [], "data": data}))
+            })
+            .mount(server)
+            .await;
+    }
     Mock::given(method("PUT"))
         .and(path_regex(
             "^/clip/v2/resource/(light|grouped_light)/[0-9a-f-]+$",
         ))
         .and(header("hue-application-key", VALID_KEY))
-        .respond_with(|request: &Request| {
+        .respond_with(move |request: &Request| {
             let mut segments = request.url.path().rsplit('/');
             let id = segments.next().unwrap_or_default();
             let rtype = segments.next().unwrap_or_default();
+            let change = serde_json::from_slice(&request.body).unwrap();
+            lights.lock().unwrap().update(id, change);
             ResponseTemplate::new(200).set_body_raw(
                 format!(r#"{{"data":[{{"rid":"{id}","rtype":"{rtype}"}}],"errors":[]}}"#),
                 "application/json",
